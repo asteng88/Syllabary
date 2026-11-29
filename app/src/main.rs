@@ -4,6 +4,7 @@ mod app;
 mod chrome;
 mod dialogs;
 mod doc;
+mod doc_legacy;
 mod docx;
 mod odt;
 mod pdf;

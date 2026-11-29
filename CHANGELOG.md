@@ -2,6 +2,17 @@
 
 All notable changes to **Syllabary** are documented in this file.
 
+## [0.2.8] - 2026-11-29
+
+### Added
+- **Native Microsoft Word 97–2003 (`.doc`) Read & Write Support (`doc_legacy.rs`):**
+  - Added a 100% pure-Rust, zero-dependency OLE2 / CFBF (v3 & v4, including Mini-FAT) and MS-DOC binary reader and writer.
+  - Preserves text (both compressed CP1252 and full Unicode UTF-16LE), character formatting (`CHPX`: bold, italic, underline, strikethrough, font size, RGB/legacy colors, highlights), paragraph formatting (`PAPX`: alignment, Heading 1–6 outline levels, spacing before/after), page breaks, and hyperlinks (`HYPERLINK` fields).
+  - Automatically detects and opens RTF (`{\rtf`) or DOCX (`PK\x03\x04`) files saved with a `.doc` extension.
+  - Integrated `.doc` across **Open**, **Save / Save As**, **File → Download → Microsoft Word 97–2003 (.doc)**, Command Palette (`Alt+/`), Windows & Linux file associations (`application/msword`), `syllabary.desktop`, and the cross-platform installer.
+
+---
+
 ## [0.2.7] - 2026-11-26
 
 ### Added

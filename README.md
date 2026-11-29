@@ -54,6 +54,7 @@ Written from the ground up in **Rust** (`eframe` / `egui`), Syllabary launches i
 | :--- | :---: | :---: | :---: | :--- |
 | **`.wpx`** (Syllabary Native) | ✅ | ✅ | ✅ | Lossless native studio format with comments, history & styling |
 | **`.docx`** (Microsoft Word) | ✅ | ✅ | ✅ | Tables, shading, borders, headers/footers, lists & embedded images |
+| **`.doc`** (Word 97–2003) | ✅ | ✅ | ✅ | Pure-Rust OLE2/CFBF MS-DOC binary reader & writer (plus RTF-as-`.doc` sniffing) |
 | **`.odt`** (OpenDocument Text) | ✅ | ✅ | ✅ | Pure-Rust ODF 1.2 (ISO/IEC 26300) reader & writer |
 | **`.pdf`** (Portable Document) | ✅ | ✅ | ✅ | Pixel-accurate `hayro` **Read** mode, in-place **Edit** mode, & `krilla` calibrated sRGB vector PDF export |
 | **`.md`** (Markdown) | ✅ | ✅ | ✅ | Full Markdown import/export + live Markdown auto-formatting |

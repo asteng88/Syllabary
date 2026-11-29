@@ -39,6 +39,7 @@ pub enum Action {
     ExportRtf,
     ExportTxt,
     ExportDocx,
+    ExportDoc,
     ExportOdt,
     ExportGdoc,
     ExportPdf,
@@ -597,10 +598,13 @@ impl App {
                     return;
                 }
             },
-            "doc" => {
-                self.toast("Old Word (.doc) files aren't supported. Save it as .docx or Rich Text first.".into());
-                return;
-            }
+            "doc" => match crate::doc_legacy::read(&bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.toast(format!("Couldn't read that Word (.doc) file: {e}"));
+                    return;
+                }
+            },
             "lwp" | "sam" | "mwp" => {
                 self.toast("Files from the 1999 program use a closed format. Save them as Rich Text (RTF) there first.".into());
                 return;
@@ -619,7 +623,7 @@ impl App {
             t.attach_pdf_exact_view(bytes);
         }
         self.next_id += 1;
-        if matches!(ext.as_str(), "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "odt" | "md" | "markdown" | "pdf") {
+        if matches!(ext.as_str(), "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pdf") {
             t.path = Some(path.to_path_buf());
         }
         self.tabs.push(t);
@@ -634,10 +638,6 @@ impl App {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if ext == "doc" {
-            self.toast("Old Word (.doc) files aren't supported. Save it as .docx or Rich Text first.".into());
-            return;
-        }
         if matches!(ext.as_str(), "lwp" | "sam" | "mwp") {
             self.toast("Files from the 1999 program use a closed format. Save them as Rich Text (RTF) there first.".into());
             return;
@@ -713,6 +713,12 @@ impl App {
                         send_prog(0.30, "Parsing Word document (.docx)…");
                         let doc = crate::docx::read(&bytes)
                             .map_err(|e| format!("Couldn't read that Word file: {e}"))?;
+                        (doc, None)
+                    }
+                    "doc" => {
+                        send_prog(0.30, "Parsing Word 97–2003 document (.doc)…");
+                        let doc = crate::doc_legacy::read(&bytes)
+                            .map_err(|e| format!("Couldn't read that Word (.doc) file: {e}"))?;
                         (doc, None)
                     }
                     "odt" => {
@@ -823,7 +829,7 @@ impl App {
                     self.next_id += 1;
                     if matches!(
                         loaded.ext.as_str(),
-                        "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "odt" | "md" | "markdown" | "pdf"
+                        "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pdf"
                     ) {
                         t.path = Some(loaded.path.clone());
                     }
@@ -950,6 +956,7 @@ impl App {
             "md" | "markdown" => doc::to_markdown(doc).into_bytes(),
             "html" | "htm" => doc::to_html(doc).into_bytes(),
             "docx" => crate::docx::write(doc),
+            "doc" => crate::doc_legacy::write(doc),
             "odt" => crate::odt::write(doc),
             "gdoc" => doc::to_gdoc(doc).into_bytes(),
             _ => doc::to_json(doc).into_bytes(),
@@ -967,14 +974,15 @@ impl App {
                 .as_ref()
                 .and_then(|p| p.extension())
                 .map(|e| e.to_string_lossy().to_lowercase())
-                .filter(|e| matches!(e.as_str(), "wpx" | "gdoc" | "docx" | "odt" | "pdf" | "md" | "rtf" | "txt"))
+                .filter(|e| matches!(e.as_str(), "wpx" | "gdoc" | "docx" | "doc" | "odt" | "pdf" | "md" | "rtf" | "txt"))
                 .unwrap_or_else(|| FILE_EXT.to_string());
             match rfd::FileDialog::new()
                 .set_file_name(format!("{base}.{default_ext}"))
                 .add_filter("Syllabary document", &[FILE_EXT])
                 .add_filter("PDF document", &["pdf"])
                 .add_filter("Google Docs", &["gdoc"])
-                .add_filter("Word document", &["docx"])
+                .add_filter("Word document (.docx)", &["docx"])
+                .add_filter("Word 97–2003 (.doc)", &["doc"])
                 .add_filter("OpenDocument Text", &["odt"])
                 .add_filter("Markdown", &["md"])
                 .add_filter("Rich Text", &["rtf"])
@@ -1096,6 +1104,7 @@ impl App {
         let filter = match ext {
             "rtf" => "Rich Text",
             "docx" => "Word document",
+            "doc" => "Word 97–2003 document",
             "odt" => "OpenDocument Text",
             "gdoc" => "Google Docs",
             "md" => "Markdown",
@@ -1516,7 +1525,8 @@ impl App {
                 Action::New => self.new_doc(),
                 Action::Open => {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Documents", &[FILE_EXT, "gdoc", "docx", "odt", "pdf", "md", "rtf", "txt"])
+                        .add_filter("Documents", &[FILE_EXT, "gdoc", "docx", "doc", "odt", "pdf", "md", "rtf", "txt"])
+                        .add_filter("Word documents", &["docx", "doc"])
                         .add_filter("OpenDocument Text", &["odt"])
                         .add_filter("PDF documents", &["pdf"])
                         .add_filter("Google Docs", &["gdoc"])
@@ -1549,6 +1559,7 @@ impl App {
                 Action::ExportRtf => self.export("rtf"),
                 Action::ExportTxt => self.export("txt"),
                 Action::ExportDocx => self.export("docx"),
+                Action::ExportDoc => self.export("doc"),
                 Action::ExportOdt => self.export("odt"),
                 Action::ExportGdoc => self.export("gdoc"),
                 Action::ExportMd => self.export("md"),

@@ -1082,6 +1082,7 @@ fn search_menus_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, quer
         (Icon::Save, "File > Download as Google Docs (.gdoc)", "", Action::ExportGdoc),
         (Icon::Save, "File > Download as Microsoft Word (.docx)", "", Action::ExportDocx),
         (Icon::Save, "File > Download as OpenDocument Text (.odt)", "", Action::ExportOdt),
+        (Icon::Save, "File > Download as Word 97-2003 (.doc)", "", Action::ExportDoc),
         (Icon::Save, "File > Download as Rich Text (.rtf)", "", Action::ExportRtf),
         (Icon::Save, "File > Download as Plain Text (.txt)", "", Action::ExportTxt),
         (Icon::Save, "File > Download as Markdown (.md)", "", Action::ExportMd),

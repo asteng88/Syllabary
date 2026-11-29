@@ -35,6 +35,13 @@ pub const SUPPORTED_EXTENSIONS: &[FileTypeSpec] = &[
         icon_index: 2,
     },
     FileTypeSpec {
+        ext: "doc",
+        label: "Word 97–2003 Document",
+        prog_id: "Syllabary.Document.doc",
+        description: "Word 97–2003 Document (Syllabary)",
+        icon_index: 2,
+    },
+    FileTypeSpec {
         ext: "odt",
         label: "OpenDocument Text",
         prog_id: "Syllabary.Document.odt",
@@ -185,6 +192,7 @@ fn mime_for_ext(ext: &str) -> &'static str {
     match ext {
         "wpx" => "application/x-syllabary",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
         "odt" => "application/vnd.oasis.opendocument.text",
         "pdf" => "application/pdf",
         "gdoc" => "application/x-syllabary-gdoc",

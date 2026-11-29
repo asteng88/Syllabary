@@ -195,7 +195,7 @@ where
          Terminal=false\n\
          Type=Application\n\
          Categories=Office;WordProcessor;\n\
-         MimeType=application/x-syllabary;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.oasis.opendocument.text;application/pdf;application/x-syllabary-gdoc;text/markdown;application/rtf;text/plain;\n\
+         MimeType=application/x-syllabary;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;application/pdf;application/x-syllabary-gdoc;text/markdown;application/rtf;text/plain;\n\
          StartupWMClass=Syllabary\n"
     );
 
@@ -239,6 +239,7 @@ where
         for mime in [
             "application/x-syllabary",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/msword",
             "application/vnd.oasis.opendocument.text",
             "application/pdf",
             "application/x-syllabary-gdoc",
@@ -345,10 +346,10 @@ where
 
     // 5. Optional file associations (registers HKCU ProgIDs + OpenWith)
     if opts.register_file_associations {
-        log("Registering default file associations (.wpx, .docx, .odt, .pdf, .md, .rtf, .txt)...");
+        log("Registering default file associations (.wpx, .docx, .doc, .odt, .pdf, .md, .rtf, .txt)...");
         let ps_assoc = format!(
             "$exe='{}'; \
-             $exts = @('.wpx','.docx','.odt','.pdf','.gdoc','.md','.rtf','.txt'); \
+             $exts = @('.wpx','.docx','.doc','.odt','.pdf','.gdoc','.md','.rtf','.txt'); \
              foreach ($e in $exts) {{ \
                $clean = $e.TrimStart('.'); \
                $prog = 'Syllabary.Document.' + $clean; \

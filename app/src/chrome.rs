@@ -481,6 +481,7 @@ impl App {
                     &[
                         ("Google Docs (.gdoc)", ""),
                         ("Microsoft Word (.docx)", ""),
+                        ("Microsoft Word 97–2003 (.doc)", ""),
                         ("PDF Document (.pdf)", ""),
                         ("Rich Text Format (.rtf)", ""),
                         ("OpenDocument Text (.odt)", ""),
@@ -494,6 +495,9 @@ impl App {
                 }
                 if mitem(ui, th, Icon::New, "Microsoft Word (.docx)", "") {
                     self.act(Action::ExportDocx);
+                }
+                if mitem(ui, th, Icon::New, "Microsoft Word 97–2003 (.doc)", "") {
+                    self.act(Action::ExportDoc);
                 }
                 if mitem(ui, th, Icon::New, "OpenDocument Text (.odt)", "") {
                     self.act(Action::ExportOdt);
