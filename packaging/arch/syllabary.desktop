@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Syllabary
+GenericName=Word Processor
+Comment=Fast, offline desktop word processor and PDF/DOCX/ODT studio
+Exec=/usr/bin/syllabary %F
+Icon=syllabary
+Terminal=false
+Type=Application
+Categories=Office;WordProcessor;
+Keywords=word;processor;document;docx;doc;odt;pdf;markdown;rtf;editor;writer;
+MimeType=application/x-syllabary;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;application/pdf;application/x-syllabary-gdoc;text/markdown;application/rtf;text/plain;
+StartupNotify=true
+StartupWMClass=Syllabary

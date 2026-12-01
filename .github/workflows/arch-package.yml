@@ -1,0 +1,76 @@
+name: Build & Upload Arch / Omarchy Package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package (e.g. v0.2.8). Defaults to latest release.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  arch-package:
+    name: Build & verify Arch (.pkg.tar.zst)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$(gh release view -R "${{ github.repository }}" --json tagName -q .tagName)"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Packaging release ${TAG} (pkgver=${VER})"
+
+      - name: Download release binary & tagged source archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VER: ${{ steps.tag.outputs.version }}
+        run: |
+          mkdir -p /tmp/arch-stage
+          gh release download "$TAG" -R "${{ github.repository }}" \
+            --pattern 'syllabary-linux' \
+            --output "/tmp/arch-stage/syllabary-linux"
+          curl -fsSL \
+            "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" \
+            -o "/tmp/arch-stage/Syllabary-${VER}.tar.gz"
+
+      - name: Build, lint, and install-test Arch package
+        env:
+          PKGVER_OVERRIDE: ${{ steps.tag.outputs.version }}
+        run: |
+          chmod +x packaging/arch/build-arch-pkg.sh
+          ./packaging/arch/build-arch-pkg.sh \
+            "$RUNNER_TEMP/arch-dist" \
+            "/tmp/arch-stage/syllabary-linux" \
+            "/tmp/arch-stage/Syllabary-${{ steps.tag.outputs.version }}.tar.gz"
+
+      - name: Upload Arch package to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VER: ${{ steps.tag.outputs.version }}
+        run: |
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
+            "$RUNNER_TEMP/arch-dist/syllabary-${VER}-1-x86_64.pkg.tar.zst" \
+            "$RUNNER_TEMP/arch-dist/syllabary-${VER}-1-x86_64.pkg.tar.zst.sha256"
