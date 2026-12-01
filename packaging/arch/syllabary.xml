@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-syllabary">
+    <comment>Syllabary Document</comment>
+    <glob pattern="*.wpx"/>
+  </mime-type>
+  <mime-type type="application/x-syllabary-gdoc">
+    <comment>Google Doc Link</comment>
+    <glob pattern="*.gdoc"/>
+  </mime-type>
+</mime-info>

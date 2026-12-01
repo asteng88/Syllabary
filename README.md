@@ -94,7 +94,18 @@ Download the installer for your OS from the [**Latest GitHub Release**](https://
   * Installs the official icon and registers Syllabary in **Applications → Office**
   * Optional trusted Desktop shortcut and `xdg-mime` default file associations
 
-### Option 2: Standalone Binary
+### Option 2: Omarchy / Arch Linux (`pacman`)
+
+Download **`syllabary-<version>-1-x86_64.pkg.tar.zst`** (and optional `.sha256`) from [**Latest GitHub Release**](https://github.com/asteng88/Syllabary/releases/latest) and install with `pacman`:
+
+```bash
+sha256sum -c syllabary-0.2.8-1-x86_64.pkg.tar.zst.sha256
+sudo pacman -U syllabary-0.2.8-1-x86_64.pkg.tar.zst
+```
+* Installs `/usr/bin/syllabary`, all **17 bundled open-source fonts** (`/usr/share/syllabary/fonts`), multi-size hicolor launcher icons, XDG `.desktop` entry, and `.wpx`/`.gdoc` MIME definitions.
+* Optional packages for offline spellcheck & printing: `sudo pacman -S hunspell-en_us cups xdg-utils`.
+
+### Option 3: Standalone Binary
 
 Download `syllabary.exe` (Windows) or `syllabary-linux` (Linux / Fedora x86_64) directly from [**Releases**](https://github.com/asteng88/Syllabary/releases/latest).
 

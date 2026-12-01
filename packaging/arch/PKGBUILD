@@ -1,0 +1,81 @@
+# Maintainer: asteng88 <https://station88retro.com>
+pkgname=syllabary
+pkgver=0.2.8
+pkgrel=1
+pkgdesc='Fast, standalone, 100% offline desktop word processor and PDF/DOCX/ODT studio'
+arch=('x86_64')
+url='https://github.com/asteng88/Syllabary'
+license=('MIT' 'OFL-1.1')
+depends=(
+  'glibc'
+  'libgcc'
+  'libglvnd'
+  'libxkbcommon'
+  'wayland'
+  'fontconfig'
+  'dbus'
+  'hicolor-icon-theme'
+  'xdg-desktop-portal'
+)
+optdepends=(
+  'hunspell-en_us: offline English (US) spell checking'
+  'cups: native CUPS printing support (lpstat/lp/lpr)'
+  'xdg-utils: default file-association registration and xdg-open preview'
+  'libx11: X11 / XWayland display fallback'
+  'libxcursor: X11 cursor theme support'
+  'libxi: X11 input support'
+  'libxkbcommon-x11: X11 keyboard layout support'
+)
+conflicts=('syllabary-bin' 'syllabary-git')
+options=('!debug')
+source=(
+  "Syllabary-${pkgver}.tar.gz::https://github.com/asteng88/Syllabary/archive/refs/tags/v${pkgver}.tar.gz"
+  'syllabary.desktop'
+  'syllabary.xml'
+)
+source_x86_64=(
+  "syllabary-${pkgver}-linux::https://github.com/asteng88/Syllabary/releases/download/v${pkgver}/syllabary-linux"
+)
+noextract=("syllabary-${pkgver}-linux")
+sha256sums=(
+  'f79b52b3badf9d4c319af6a6b2ac9cfa98cadab2ffe052e63982c70bc0cbe94a'
+  'b0eab779e8f9e0503c535a6114ae28eee23f81738d6fcfc13a9adfb93738117a'
+  '7fc2aa67f85cdc93b8fb143728db7aa6d20cb731dfe97abc284c549ae18c746d'
+)
+sha256sums_x86_64=(
+  '2e571eb9e1d5ee1134d88af581c697252f9a906b1b81a49c73e405625aa89a50'
+)
+
+package() {
+  local src_root="$srcdir/Syllabary-${pkgver}"
+
+  # Executable binary
+  install -Dm755 "$srcdir/syllabary-${pkgver}-linux" "$pkgdir/usr/bin/syllabary"
+
+  # XDG desktop entry & custom MIME types (.wpx, .gdoc)
+  install -Dm644 "$srcdir/syllabary.desktop" "$pkgdir/usr/share/applications/syllabary.desktop"
+  install -Dm644 "$srcdir/syllabary.xml" "$pkgdir/usr/share/mime/packages/syllabary.xml"
+
+  # Multi-size hicolor launcher icons
+  for sz in 16 24 32 48 64 128 256 512; do
+    install -Dm644 \
+      "$src_root/app/assets/icons/linux/syllabary_${sz}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/syllabary.png"
+  done
+
+  # 17 bundled open-source font families (auto-discovered from /usr/share/syllabary/fonts)
+  install -dm755 "$pkgdir/usr/share/syllabary/fonts"
+  install -Dm644 "$src_root/app/fonts/README.md" "$pkgdir/usr/share/syllabary/fonts/README.md"
+  for font_dir in "$src_root/app/fonts"/*/; do
+    local family
+    family="$(basename "$font_dir")"
+    install -dm755 "$pkgdir/usr/share/syllabary/fonts/$family"
+    for f in "$font_dir"*; do
+      install -Dm644 "$f" "$pkgdir/usr/share/syllabary/fonts/$family/$(basename "$f")"
+    done
+  done
+
+  # Licenses (MIT + SIL OFL 1.1 for bundled fonts)
+  install -Dm644 "$src_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$src_root/app/fonts/inter/OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/OFL-1.1.txt"
+}
