@@ -20,6 +20,7 @@ mod fonts;
 mod gdoc;
 mod html;
 mod markdown;
+mod pmd;
 mod icons;
 mod layout;
 mod scrollbar;

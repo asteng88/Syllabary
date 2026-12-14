@@ -1086,6 +1086,7 @@ fn search_menus_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, quer
         (Icon::Save, "File > Download as Rich Text (.rtf)", "", Action::ExportRtf),
         (Icon::Save, "File > Download as Plain Text (.txt)", "", Action::ExportTxt),
         (Icon::Save, "File > Download as Markdown (.md)", "", Action::ExportMd),
+        (Icon::Save, "File > Download as Portable Markdown (.pmd)", "", Action::ExportPmd),
         (Icon::Save, "File > Download as Web Page (.html)", "", Action::ExportHtml),
         (Icon::EditMode, "File > Rename document…", "", Action::Dialog(Dialog::Rename(app.tab_ref().title()))),
         (Icon::EditMode, "File > Version history > Name current version…", "", Action::OpenNameVersion),

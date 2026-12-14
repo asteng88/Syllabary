@@ -4518,6 +4518,14 @@ mod tests {
         let re_rtf = from_rtf(&to_rtf(&doc));
         assert_pinpoint_layout_match(&ctx, &book, &doc, &re_rtf, "ChairmanOutline .rtf", 0);
 
+        let pmd_co1 = crate::pmd::to_pmd(&doc);
+        let pmd_co_parsed = pmd_parser::parse(&pmd_co1).expect("ChairmanOutline .pmd parse");
+        assert!(pmd_parser::check(&pmd_co_parsed).is_empty(), "ChairmanOutline .pmd valid");
+        let pmd_co_doc1 = crate::pmd::from_pmd(&pmd_co1).expect("ChairmanOutline .pmd read 1");
+        let pmd_co2 = crate::pmd::to_pmd(&pmd_co_doc1);
+        let pmd_co_doc2 = crate::pmd::from_pmd(&pmd_co2).expect("ChairmanOutline .pmd read 2");
+        assert_pinpoint_layout_match(&ctx, &book, &pmd_co_doc1, &pmd_co_doc2, "ChairmanOutline .pmd", 0);
+
         // Render high-DPI WYSIWYG page image to artifact directory for visual side-by-side inspection
         let pages = crate::pdf::render_pages_rgba(&ctx, &doc, &book, 2.0);
         assert_eq!(pages.len(), 1);
@@ -4574,7 +4582,29 @@ mod tests {
             assert_eq!(md_str1, md_str2, "[.md doc #{i}] markdown serialization should be idempotent");
             assert_pinpoint_layout_match(&ctx, &book, &md_doc1, &md_doc2, ".md", i);
 
-            // 6. Plain Text (.txt) — 50 documents (exact line/paragraph & layout convergence)
+            // 6. Portable Markdown (.pmd) — 50 documents (PMD 0.1 spec check + style check + idempotent layout convergence)
+            let pmd_str1 = crate::pmd::to_pmd(&ref_doc);
+            assert!(!pmd_str1.contains('\r'), "[.pmd doc #{i}] PMD must not contain CR");
+            let pmd_parsed1 = pmd_parser::parse(&pmd_str1)
+                .unwrap_or_else(|e| panic!("[.pmd doc #{i}] pass-1 parse error at line {}: {}", e.line, e.message));
+            let pmd_errs1 = pmd_parser::check(&pmd_parsed1);
+            assert!(pmd_errs1.is_empty(), "[.pmd doc #{i}] pass-1 pmd_parser::check errors: {pmd_errs1:?}");
+            pmd_style::Stylesheet::new(pmd_parsed1.style)
+                .unwrap_or_else(|e| panic!("[.pmd doc #{i}] pass-1 style error at line {}: {}", e.line, e.message));
+            let pmd_doc1 = crate::pmd::from_pmd(&pmd_str1).expect("pmd parse 1");
+
+            let pmd_str2 = crate::pmd::to_pmd(&pmd_doc1);
+            let pmd_parsed2 = pmd_parser::parse(&pmd_str2)
+                .unwrap_or_else(|e| panic!("[.pmd doc #{i}] pass-2 parse error at line {}: {}", e.line, e.message));
+            let pmd_errs2 = pmd_parser::check(&pmd_parsed2);
+            assert!(pmd_errs2.is_empty(), "[.pmd doc #{i}] pass-2 pmd_parser::check errors: {pmd_errs2:?}");
+            pmd_style::Stylesheet::new(pmd_parsed2.style)
+                .unwrap_or_else(|e| panic!("[.pmd doc #{i}] pass-2 style error at line {}: {}", e.line, e.message));
+            let pmd_doc2 = crate::pmd::from_pmd(&pmd_str2).expect("pmd parse 2");
+            assert_eq!(pmd_str1, pmd_str2, "[.pmd doc #{i}] PMD serialization should be idempotent");
+            assert_pinpoint_layout_match(&ctx, &book, &pmd_doc1, &pmd_doc2, ".pmd", i);
+
+            // 7. Plain Text (.txt) — 50 documents (exact line/paragraph & layout convergence)
             let txt_str1 = ref_doc.plain_text();
             let txt_doc1 = from_plain(&txt_str1);
             let txt_str2 = txt_doc1.plain_text();
@@ -4588,9 +4618,26 @@ mod tests {
                 let pages_docx = crate::pdf::render_pages_rgba(&ctx, &docx_doc, &book, 1.0);
                 let pages_gdoc = crate::pdf::render_pages_rgba(&ctx, &gdoc_api_doc, &book, 1.0);
                 let pages_rtf = crate::pdf::render_pages_rgba(&ctx, &rtf_doc, &book, 1.0);
+                let pages_pmd1 = crate::pdf::render_pages_rgba(&ctx, &pmd_doc1, &book, 1.0);
+                let pages_pmd2 = crate::pdf::render_pages_rgba(&ctx, &pmd_doc2, &book, 1.0);
                 assert_eq!(pages_ref.len(), pages_docx.len());
                 assert_eq!(pages_ref.len(), pages_gdoc.len());
                 assert_eq!(pages_ref.len(), pages_rtf.len());
+                assert_eq!(pages_pmd1.len(), pages_pmd2.len());
+                for p_idx in 0..pages_pmd1.len() {
+                    assert_eq!(pages_pmd1[p_idx].0, pages_pmd2[p_idx].0);
+                    assert_eq!(pages_pmd1[p_idx].1, pages_pmd2[p_idx].1);
+                    let diff_pmd = pages_pmd1[p_idx]
+                        .2
+                        .iter()
+                        .zip(pages_pmd2[p_idx].2.iter())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(
+                        diff_pmd, 0,
+                        "[doc #{i} page #{p_idx}] .pmd round-trip rendered RGBA pixels differ in {diff_pmd} bytes!"
+                    );
+                }
                 for p_idx in 0..pages_ref.len() {
                     assert_eq!(pages_ref[p_idx].0, pages_docx[p_idx].0);
                     assert_eq!(pages_ref[p_idx].1, pages_docx[p_idx].1);

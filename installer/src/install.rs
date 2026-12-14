@@ -195,7 +195,7 @@ where
          Terminal=false\n\
          Type=Application\n\
          Categories=Office;WordProcessor;\n\
-         MimeType=application/x-syllabary;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;application/pdf;application/x-syllabary-gdoc;text/markdown;application/rtf;text/plain;\n\
+         MimeType=application/x-syllabary;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/vnd.oasis.opendocument.text;application/pdf;application/x-syllabary-gdoc;text/markdown;text/x-portable-markdown;application/rtf;text/plain;\n\
          StartupWMClass=Syllabary\n"
     );
 
@@ -212,7 +212,7 @@ where
         let _ = Command::new("update-desktop-database").arg(&apps_dir).status();
     }
 
-    // 4. Register custom .wpx and .gdoc MIME types
+    // 4. Register custom .wpx, .gdoc, and .pmd MIME types
     let mime_pkgs = data_dir.join("mime").join("packages");
     if fs::create_dir_all(&mime_pkgs).is_ok() {
         let mime_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -224,6 +224,14 @@ where
   <mime-type type="application/x-syllabary-gdoc">
     <comment>Google Doc Link</comment>
     <glob pattern="*.gdoc"/>
+  </mime-type>
+  <mime-type type="text/x-portable-markdown">
+    <comment>Portable Markdown Document</comment>
+    <sub-class-of type="text/plain"/>
+    <magic priority="80">
+      <match type="string" offset="0" value="%PMD-"/>
+    </magic>
+    <glob pattern="*.pmd"/>
   </mime-type>
 </mime-info>
 "#;
@@ -244,6 +252,7 @@ where
             "application/pdf",
             "application/x-syllabary-gdoc",
             "text/markdown",
+            "text/x-portable-markdown",
             "application/rtf",
             "text/plain",
         ] {
@@ -346,10 +355,10 @@ where
 
     // 5. Optional file associations (registers HKCU ProgIDs + OpenWith)
     if opts.register_file_associations {
-        log("Registering default file associations (.wpx, .docx, .doc, .odt, .pdf, .md, .rtf, .txt)...");
+        log("Registering default file associations (.wpx, .docx, .doc, .odt, .pdf, .md, .pmd, .rtf, .txt)...");
         let ps_assoc = format!(
             "$exe='{}'; \
-             $exts = @('.wpx','.docx','.doc','.odt','.pdf','.gdoc','.md','.rtf','.txt'); \
+             $exts = @('.wpx','.docx','.doc','.odt','.pdf','.gdoc','.md','.pmd','.rtf','.txt'); \
              foreach ($e in $exts) {{ \
                $clean = $e.TrimStart('.'); \
                $prog = 'Syllabary.Document.' + $clean; \

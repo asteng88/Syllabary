@@ -44,6 +44,7 @@ pub enum Action {
     ExportGdoc,
     ExportPdf,
     ExportMd,
+    ExportPmd,
     ExportHtml,
     Print,
     LineSpacing(f32),
@@ -577,6 +578,13 @@ impl App {
             // RTF is 7-bit with 8-bit escapes and raw \bin data: keep every byte as-is
             "rtf" => doc::from_rtf(&bytes.iter().map(|&b| b as char).collect::<String>()),
             "md" | "markdown" => doc::from_markdown(&text),
+            "pmd" => match crate::pmd::read(&bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.toast(format!("Couldn't read that Portable Markdown file: {e}"));
+                    return;
+                }
+            },
             "docx" => match crate::docx::read(&bytes) {
                 Ok(d) => d,
                 Err(e) => {
@@ -623,7 +631,7 @@ impl App {
             t.attach_pdf_exact_view(bytes);
         }
         self.next_id += 1;
-        if matches!(ext.as_str(), "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pdf") {
+        if matches!(ext.as_str(), "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pmd" | "pdf") {
             t.path = Some(path.to_path_buf());
         }
         self.tabs.push(t);
@@ -751,6 +759,12 @@ impl App {
                         let text = doc::decode_text(&bytes);
                         (doc::from_markdown(&text), None)
                     }
+                    "pmd" => {
+                        send_prog(0.30, "Parsing Portable Markdown (.pmd)…");
+                        let doc = crate::pmd::read(&bytes)
+                            .map_err(|e| format!("Couldn't read that Portable Markdown file: {e}"))?;
+                        (doc, None)
+                    }
                     _ => {
                         send_prog(0.35, "Decoding text document…");
                         let text = doc::decode_text(&bytes);
@@ -829,7 +843,7 @@ impl App {
                     self.next_id += 1;
                     if matches!(
                         loaded.ext.as_str(),
-                        "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pdf"
+                        "wpx" | "gdoc" | "rtf" | "txt" | "docx" | "doc" | "odt" | "md" | "markdown" | "pmd" | "pdf"
                     ) {
                         t.path = Some(loaded.path.clone());
                     }
@@ -954,6 +968,7 @@ impl App {
             "rtf" => doc::to_rtf(doc).into_bytes(),
             "txt" => doc.plain_text().replace('\n', "\r\n").into_bytes(),
             "md" | "markdown" => doc::to_markdown(doc).into_bytes(),
+            "pmd" => crate::pmd::write(doc),
             "html" | "htm" => doc::to_html(doc).into_bytes(),
             "docx" => crate::docx::write(doc),
             "doc" => crate::doc_legacy::write(doc),
@@ -974,7 +989,7 @@ impl App {
                 .as_ref()
                 .and_then(|p| p.extension())
                 .map(|e| e.to_string_lossy().to_lowercase())
-                .filter(|e| matches!(e.as_str(), "wpx" | "gdoc" | "docx" | "doc" | "odt" | "pdf" | "md" | "rtf" | "txt"))
+                .filter(|e| matches!(e.as_str(), "wpx" | "gdoc" | "docx" | "doc" | "odt" | "pdf" | "md" | "pmd" | "rtf" | "txt"))
                 .unwrap_or_else(|| FILE_EXT.to_string());
             match rfd::FileDialog::new()
                 .set_file_name(format!("{base}.{default_ext}"))
@@ -985,6 +1000,7 @@ impl App {
                 .add_filter("Word 97–2003 (.doc)", &["doc"])
                 .add_filter("OpenDocument Text", &["odt"])
                 .add_filter("Markdown", &["md"])
+                .add_filter("Portable Markdown", &["pmd"])
                 .add_filter("Rich Text", &["rtf"])
                 .add_filter("Plain text", &["txt"])
                 .save_file()
@@ -1108,6 +1124,7 @@ impl App {
             "odt" => "OpenDocument Text",
             "gdoc" => "Google Docs",
             "md" => "Markdown",
+            "pmd" => "Portable Markdown",
             "html" => "Web Page (HTML)",
             _ => "Plain text",
         };
@@ -1525,11 +1542,12 @@ impl App {
                 Action::New => self.new_doc(),
                 Action::Open => {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Documents", &[FILE_EXT, "gdoc", "docx", "doc", "odt", "pdf", "md", "rtf", "txt"])
+                        .add_filter("Documents", &[FILE_EXT, "gdoc", "docx", "doc", "odt", "pdf", "md", "pmd", "rtf", "txt"])
                         .add_filter("Word documents", &["docx", "doc"])
                         .add_filter("OpenDocument Text", &["odt"])
                         .add_filter("PDF documents", &["pdf"])
                         .add_filter("Google Docs", &["gdoc"])
+                        .add_filter("Portable Markdown", &["pmd"])
                         .add_filter("All files", &["*"])
                         .pick_file()
                     {
@@ -1563,6 +1581,7 @@ impl App {
                 Action::ExportOdt => self.export("odt"),
                 Action::ExportGdoc => self.export("gdoc"),
                 Action::ExportMd => self.export("md"),
+                Action::ExportPmd => self.export("pmd"),
                 Action::ExportHtml => self.export("html"),
                 Action::ExportPdf => self.export_pdf(ctx),
                 Action::Print => self.print_doc(ctx),
