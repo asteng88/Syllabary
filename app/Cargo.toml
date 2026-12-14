@@ -19,6 +19,9 @@ dirs = "7"
 miniz_oxide = "0.8"
 crc32fast = "1"
 pulldown-cmark = "0.13"
+pmd-parser = { git = "https://github.com/portable-markdown/pmd-rs", rev = "9af0341895e5a3bd9ab68537b6cd4c1aacef1370" }
+pmd-style = { git = "https://github.com/portable-markdown/pmd-rs", rev = "9af0341895e5a3bd9ab68537b6cd4c1aacef1370" }
+resvg = { version = "0.45", default-features = false }
 krilla = "0.8"
 hayro = "0.9"
 ureq = "3"

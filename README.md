@@ -22,7 +22,7 @@
 
 **Syllabary** is a modern, native desktop word processor crafted for writers, engineers, and everyday document workflows who want the polish of a contemporary studio editor **without** cloud lock-in, subscriptions, Electron bloat, or telemetry.
 
-Written from the ground up in **Rust** (`eframe` / `egui`), Syllabary launches in milliseconds, renders crisp typography with **17 bundled open-source fonts**, edits `.docx`, `.odt`, `.pdf`, `.md`, `.rtf`, `.gdoc`, `.txt`, and native `.wpx` files directly on your machine, and ships with a dedicated cross-platform GUI installer for **Windows** and **Linux**.
+Written from the ground up in **Rust** (`eframe` / `egui`), Syllabary launches in milliseconds, renders crisp typography with **17 bundled open-source fonts**, edits `.docx`, `.doc`, `.odt`, `.pdf`, `.md`, `.pmd`, `.rtf`, `.gdoc`, `.txt`, and native `.wpx` files directly on your machine, and ships with a dedicated cross-platform GUI installer for **Windows** and **Linux**.
 
 ---
 
@@ -58,6 +58,7 @@ Written from the ground up in **Rust** (`eframe` / `egui`), Syllabary launches i
 | **`.odt`** (OpenDocument Text) | ✅ | ✅ | ✅ | Pure-Rust ODF 1.2 (ISO/IEC 26300) reader & writer |
 | **`.pdf`** (Portable Document) | ✅ | ✅ | ✅ | Pixel-accurate `hayro` **Read** mode, in-place **Edit** mode, & `krilla` calibrated sRGB vector PDF export |
 | **`.md`** (Markdown) | ✅ | ✅ | ✅ | Full Markdown import/export + live Markdown auto-formatting |
+| **`.pmd`** (Portable Markdown) | ✅ | ✅ | ✅ | Single-file PMD 0.1 (`portable-markdown/pmd-rs`) with CSS styles, embedded images/SVG/fonts, tables, forms & comments |
 | **`.rtf`** (Rich Text Format) | ✅ | ✅ | ✅ | Rich styling, tables & legacy document interoperability |
 | **`.gdoc`** / **`.txt`** | ✅ | ✅ | ✅ | Seamless Google Docs & UTF-8/UTF-16/Windows-1252 plain text support |
 

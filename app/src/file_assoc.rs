@@ -70,6 +70,13 @@ pub const SUPPORTED_EXTENSIONS: &[FileTypeSpec] = &[
         icon_index: 5,
     },
     FileTypeSpec {
+        ext: "pmd",
+        label: "Portable Markdown",
+        prog_id: "Syllabary.Document.pmd",
+        description: "Portable Markdown Document (Syllabary)",
+        icon_index: 5,
+    },
+    FileTypeSpec {
         ext: "rtf",
         label: "Rich Text Format",
         prog_id: "Syllabary.Document.rtf",
@@ -197,6 +204,7 @@ fn mime_for_ext(ext: &str) -> &'static str {
         "pdf" => "application/pdf",
         "gdoc" => "application/x-syllabary-gdoc",
         "md" => "text/markdown",
+        "pmd" => "text/x-portable-markdown",
         "rtf" => "application/rtf",
         "txt" => "text/plain",
         _ => "application/octet-stream",
@@ -251,6 +259,14 @@ pub fn apply_default_associations(extensions: &[String]) -> Result<ApplyResult, 
   <mime-type type="application/x-syllabary-gdoc">
     <comment>Google Doc Link</comment>
     <glob pattern="*.gdoc"/>
+  </mime-type>
+  <mime-type type="text/x-portable-markdown">
+    <comment>Portable Markdown Document</comment>
+    <sub-class-of type="text/plain"/>
+    <magic priority="80">
+      <match type="string" offset="0" value="%PMD-"/>
+    </magic>
+    <glob pattern="*.pmd"/>
   </mime-type>
 </mime-info>
 "#;
@@ -484,18 +500,19 @@ mod tests {
             ".DOCX".to_string(),
             "odt".to_string(),
             "  .md ".to_string(),
+            ".PMD".to_string(),
             "docx".to_string(),
             "exe".to_string(),
         ];
         let specs = normalize_selected_extensions(&input);
         let exts: Vec<&str> = specs.iter().map(|s| s.ext).collect();
-        assert_eq!(exts, vec!["docx", "odt", "md"]);
+        assert_eq!(exts, vec!["docx", "odt", "md", "pmd"]);
     }
 
     #[test]
     fn default_selected_includes_odt_and_core_formats() {
         let defs = default_selected_extensions();
-        for expected in ["wpx", "docx", "odt", "pdf", "gdoc", "md", "rtf", "txt"] {
+        for expected in ["wpx", "docx", "doc", "odt", "pdf", "gdoc", "md", "pmd", "rtf", "txt"] {
             assert!(defs.iter().any(|e| e == expected), "missing {expected}");
         }
     }

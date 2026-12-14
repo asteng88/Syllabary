@@ -3009,6 +3009,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "pmd-parser"
+version = "0.1.0"
+source = "git+https://github.com/portable-markdown/pmd-rs?rev=9af0341895e5a3bd9ab68537b6cd4c1aacef1370#9af0341895e5a3bd9ab68537b6cd4c1aacef1370"
+
+[[package]]
+name = "pmd-style"
+version = "0.1.0"
+source = "git+https://github.com/portable-markdown/pmd-rs?rev=9af0341895e5a3bd9ab68537b6cd4c1aacef1370#9af0341895e5a3bd9ab68537b6cd4c1aacef1370"
+dependencies = [
+ "pmd-parser",
+]
+
+[[package]]
 name = "png"
 version = "0.17.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3874,7 +3887,10 @@ dependencies = [
  "krilla",
  "miniz_oxide 0.8.9",
  "modernrust",
+ "pmd-parser",
+ "pmd-style",
  "pulldown-cmark",
+ "resvg",
  "rfd",
  "serde",
  "serde_json",

@@ -487,6 +487,7 @@ impl App {
                         ("OpenDocument Text (.odt)", ""),
                         ("Plain Text (.txt)", ""),
                         ("Markdown (.md)", ""),
+                        ("Portable Markdown (.pmd)", ""),
                         ("Web Page (.html)", ""),
                     ],
                 );
@@ -513,6 +514,9 @@ impl App {
                 }
                 if mitem(ui, th, Icon::New, "Markdown (.md)", "") {
                     self.act(Action::ExportMd);
+                }
+                if mitem(ui, th, Icon::New, "Portable Markdown (.pmd)", "") {
+                    self.act(Action::ExportPmd);
                 }
                 if mitem(ui, th, Icon::New, "Web Page (.html)", "") {
                     self.act(Action::ExportHtml);

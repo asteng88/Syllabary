@@ -433,7 +433,7 @@ impl eframe::App for InstallerApp {
 
                                 ui.checkbox(
                                     &mut self.opts.register_file_associations,
-                                    "Register as default app for .wpx, .docx, .odt, .pdf, .md, .rtf, .txt",
+                                    "Register as default app for .wpx, .docx, .doc, .odt, .pdf, .md, .pmd, .rtf, .txt",
                                 );
 
                                 #[cfg(windows)]
