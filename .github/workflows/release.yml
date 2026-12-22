@@ -51,7 +51,7 @@ jobs:
             echo "New version detected: ${TAG} — starting cross-platform release build."
           fi
 
-  build:
+  build-core:
     name: Build (${{ matrix.label }})
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
@@ -62,16 +62,9 @@ jobs:
           - label: Windows x86_64
             os: windows-latest
             artifact: syllabary-windows-x86_64.exe
-            allow_failure: false
           - label: Linux x86_64
             os: ubuntu-latest
             artifact: syllabary-linux-x86_64
-            allow_failure: false
-          - label: macOS arm64
-            os: macos-14
-            artifact: syllabary-macos-arm64.dmg
-            allow_failure: true
-    continue-on-error: ${{ matrix.allow_failure }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -136,8 +129,53 @@ jobs:
           cp app/target/release/syllabary "dist/${{ matrix.artifact }}"
           chmod +x "dist/${{ matrix.artifact }}"
 
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  build-macos:
+    name: Build (macOS arm64)
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app -> target
+
+      - name: Point modernrust to remote GitHub repository for CI
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          cargo_toml = Path("app/Cargo.toml")
+          text = cargo_toml.read_text(encoding="utf-8")
+          updated = re.sub(
+              r'modernrust\s*=\s*\{\s*path\s*=\s*"[^"]+"\s*\}',
+              'modernrust = { git = "https://github.com/asteng88/ModernUI.git", branch = "main" }',
+              text,
+          )
+          cargo_toml.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Build release binary
+        working-directory: app
+        run: cargo build --release
+
       - name: Package macOS .app and .dmg
-        if: runner.os == 'macOS'
         shell: bash
         env:
           APP_VERSION: ${{ needs.check-version.outputs.version }}
@@ -175,21 +213,25 @@ jobs:
             -volname "Syllabary ${APP_VERSION}" \
             -srcfolder dist/Syllabary.app \
             -ov -format UDZO \
-            "dist/${{ matrix.artifact }}"
+            "dist/syllabary-macos-arm64.dmg"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: syllabary-macos-arm64.dmg
+          path: dist/syllabary-macos-arm64.dmg
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs:
       - check-version
-      - build
-    if: needs.check-version.outputs.should_release == 'true'
+      - build-core
+      - build-macos
+    if: >-
+      always() &&
+      needs.check-version.outputs.should_release == 'true' &&
+      needs.build-core.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
