@@ -4035,8 +4035,13 @@ pub fn to_markdown(doc: &Document) -> String {
     crate::markdown::to_markdown(doc)
 }
 
+#[cfg(test)]
 pub fn from_markdown(src: &str) -> Document {
     crate::markdown::from_markdown(src)
+}
+
+pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) -> Document {
+    crate::markdown::from_markdown_with_base(src, base_dir)
 }
 
 pub fn to_html(doc: &Document) -> String {

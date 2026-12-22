@@ -1689,7 +1689,10 @@ mod render_probe {
                 "rtf" => {
                     crate::doc::from_rtf(&bytes.iter().map(|&b| b as char).collect::<String>())
                 }
-                "md" => crate::doc::from_markdown(&crate::doc::decode_text(&bytes)),
+                "md" => crate::doc::from_markdown_with_base(
+                    &crate::doc::decode_text(&bytes),
+                    std::path::Path::new(path).parent(),
+                ),
                 "gdoc" => crate::doc::from_gdoc(&crate::doc::decode_text(&bytes)).unwrap(),
                 _ => crate::doc::from_plain(&crate::doc::decode_text(&bytes)),
             };

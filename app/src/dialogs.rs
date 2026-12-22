@@ -626,12 +626,31 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.hyperlink_to("station88retro.com", "https://station88retro.com");
                 });
                 ui.add_space(8.0);
+                let mr = app.mr_palette();
                 ui.horizontal(|ui| {
-                    if ui.button("Check for Updates…").clicked() {
+                    if modernrust::modern_button(
+                        ui,
+                        &mr,
+                        "Check for Updates…",
+                        modernrust::Role::Primary,
+                        modernrust::ButtonVariant::Filled,
+                        Some(modernrust::Icon::Refresh),
+                    )
+                    .clicked()
+                    {
                         app.act(Action::CheckForUpdates);
                         close = true;
                     }
-                    if ui.button("Show Splash Screen").clicked() {
+                    if modernrust::modern_button(
+                        ui,
+                        &mr,
+                        "Show Splash Screen",
+                        modernrust::Role::Secondary,
+                        modernrust::ButtonVariant::Outline,
+                        Some(modernrust::Icon::Sparkles),
+                    )
+                    .clicked()
+                    {
                         app.splash.replay();
                         close = true;
                     }
@@ -664,16 +683,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 .weak(),
                             );
                             ui.add_space(8.0);
+                            let mr = app.mr_palette();
+                            let ok_col = mr.role_color(modernrust::Role::Success);
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgba_unmultiplied(25, 135, 84, 24))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(25, 135, 84)))
+                                .fill(mr.role_subtle_bg(modernrust::Role::Success))
+                                .stroke(egui::Stroke::new(1.0, ok_col))
                                 .corner_radius(6)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("100% Data Preservation Guaranteed")
                                             .strong()
-                                            .color(egui::Color32::from_rgb(25, 135, 84)),
+                                            .color(ok_col),
                                     );
                                     ui.label("Updating replaces the executable in-place on disk. Your documents, settings, and history stay untouched.");
                                 });
@@ -1569,11 +1590,12 @@ fn dictionary_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, now: f
             let vowels = word.chars().filter(|c| "aeiouyAEIOUY".contains(*c)).count().max(1);
             ui.label(RichText::new(format!("{chars} letters • ~{vowels} syllable(s)")).weak());
             ui.separator();
+            let mr = app.mr_palette();
             let misspelled = app.speller.available() && !app.speller.errors(&word.chars().collect::<Vec<_>>()).is_empty();
             if misspelled {
-                ui.label(RichText::new("⚠ Not found in system dictionary").color(egui::Color32::from_rgb(220, 38, 38)));
+                ui.label(RichText::new("Not found in system dictionary").color(mr.role_color(modernrust::Role::Danger)));
             } else {
-                ui.label(RichText::new("✓ Valid spelling in dictionary").color(egui::Color32::from_rgb(22, 163, 74)));
+                ui.label(RichText::new("Valid spelling in dictionary").color(mr.role_color(modernrust::Role::Success)));
             }
             let sugg = app.speller.suggest(&word);
             if !sugg.is_empty() {
@@ -1966,8 +1988,9 @@ fn spell_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, now: f64) {
                 }
             }
             Some(_) => {
+                let mr = app.mr_palette();
                 ui.label("Change:");
-                ui.label(RichText::new(&word).size(18.0).color(egui::Color32::from_rgb(220, 38, 38)).strong());
+                ui.label(RichText::new(&word).size(18.0).color(mr.role_color(modernrust::Role::Danger)).strong());
                 let short: String = context.chars().take(140).collect();
                 ui.label(RichText::new(short).weak().italics());
                 ui.separator();
@@ -2431,15 +2454,43 @@ fn image_props_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, img_i
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(4.0);
+        let mr = app.mr_palette();
         ui.horizontal(|ui| {
-            if ui.button("Replace from file…").clicked() {
+            if modernrust::modern_button(
+                ui,
+                &mr,
+                "Replace from file…",
+                modernrust::Role::Secondary,
+                modernrust::ButtonVariant::Outline,
+                Some(modernrust::Icon::Image),
+            )
+            .clicked()
+            {
                 replace_clicked = true;
             }
-            if ui.button(RichText::new("Remove image").color(egui::Color32::from_rgb(220, 38, 38))).clicked() {
+            if modernrust::modern_button(
+                ui,
+                &mr,
+                "Remove image",
+                modernrust::Role::Danger,
+                modernrust::ButtonVariant::Outline,
+                Some(modernrust::Icon::Trash),
+            )
+            .clicked()
+            {
                 delete_clicked = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
+                if modernrust::modern_button(
+                    ui,
+                    &mr,
+                    "Done",
+                    modernrust::Role::Primary,
+                    modernrust::ButtonVariant::Filled,
+                    Some(modernrust::Icon::Check),
+                )
+                .clicked()
+                {
                     done_clicked = true;
                 }
             });

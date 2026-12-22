@@ -2,6 +2,7 @@
 
 mod app;
 mod chrome;
+mod deps;
 mod dialogs;
 mod doc;
 mod doc_legacy;

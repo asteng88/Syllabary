@@ -79,6 +79,8 @@ pub enum Action {
     ZoomOut,
     Draft(bool),
     ToggleDark,
+    SetTheme(modernrust::ThemePreset),
+    OpenDepManager,
     CheckForUpdates,
     PageBreak,
     HorizontalRule,
@@ -182,6 +184,8 @@ pub struct Config {
     pub recent_fonts: Vec<u16>,
     pub shortcut_preset: ShortcutPreset,
     pub assoc_extensions: Vec<String>,
+    pub show_splash: bool,
+    pub theme_id: String,
 }
 
 impl Default for Config {
@@ -203,6 +207,8 @@ impl Default for Config {
             recent_fonts: Vec::new(),
             shortcut_preset: ShortcutPreset::default(),
             assoc_extensions: crate::file_assoc::default_selected_extensions(),
+            show_splash: false,
+            theme_id: modernrust::ThemePreset::FluentLight.id().to_string(),
         }
     }
 }
@@ -346,6 +352,7 @@ pub struct App {
     pub doc_load: Option<DocLoadJob>,
     pub doc_load_queue: Vec<PathBuf>,
     pub splash: crate::splash::SplashState,
+    pub dep_mgr: crate::deps::DepManagerState,
 }
 
 impl App {
@@ -353,12 +360,24 @@ impl App {
         let book = fonts::install(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut cfg = if screenshot.is_some() { Config::default() } else { load_config() };
-        if std::env::var("SYLLABARY_DARK").is_ok() || std::env::var("SCRIBE_DARK").is_ok() {
-            cfg.dark = true;
+        let mut preset = modernrust::ThemePreset::from_name(&cfg.theme_id).unwrap_or(if cfg.dark {
+            modernrust::ThemePreset::FluentDark
+        } else {
+            modernrust::ThemePreset::FluentLight
+        });
+        if cfg.dark && !preset.palette().dark && cfg.theme_id == modernrust::ThemePreset::FluentLight.id() {
+            preset = modernrust::ThemePreset::FluentDark;
         }
-        let theme = if cfg.dark { Theme::dark() } else { Theme::light() };
+        if std::env::var("SYLLABARY_DARK").is_ok() || std::env::var("SCRIBE_DARK").is_ok() {
+            preset = modernrust::ThemePreset::FluentDark;
+        }
+        cfg.theme_id = preset.id().to_string();
+        cfg.dark = preset.palette().dark;
+        let theme = Theme::from_preset(preset);
         theme.apply(&cc.egui_ctx);
-        let show_splash = (screenshot.is_none() && std::env::var("SYLLABARY_NO_SPLASH").is_err())
+        let show_splash = (cfg.show_splash
+            && screenshot.is_none()
+            && std::env::var("SYLLABARY_NO_SPLASH").is_err())
             || std::env::var("SYLLABARY_SHOW_SPLASH").is_ok();
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -414,6 +433,7 @@ impl App {
             doc_load: None,
             doc_load_queue: Vec::new(),
             splash: crate::splash::SplashState::new(show_splash),
+            dep_mgr: crate::deps::DepManagerState::default(),
         };
         crate::updater::cleanup_old_executable_backup();
         if app.screenshot.is_none()
@@ -576,7 +596,7 @@ impl App {
             },
             // RTF is 7-bit with 8-bit escapes and raw \bin data: keep every byte as-is
             "rtf" => doc::from_rtf(&bytes.iter().map(|&b| b as char).collect::<String>()),
-            "md" | "markdown" => doc::from_markdown(&text),
+            "md" | "markdown" => doc::from_markdown_with_base(&text, path.parent()),
             "docx" => match crate::docx::read(&bytes) {
                 Ok(d) => d,
                 Err(e) => {
@@ -749,7 +769,7 @@ impl App {
                     "md" | "markdown" => {
                         send_prog(0.35, "Parsing Markdown document…");
                         let text = doc::decode_text(&bytes);
-                        (doc::from_markdown(&text), None)
+                        (doc::from_markdown_with_base(&text, path_buf.parent()), None)
                     }
                     _ => {
                         send_prog(0.35, "Decoding text document…");
@@ -1144,13 +1164,9 @@ impl App {
         }
     }
 
-    /// Returns the active ModernRust Fluent palette matching Syllabary's Light / Dark mode.
+    /// Returns the active ModernRust unified theme palette.
     pub fn mr_palette(&self) -> modernrust::ThemePalette {
-        if self.cfg.dark {
-            modernrust::ThemePreset::ObsidianPaper.palette()
-        } else {
-            modernrust::ThemePreset::FluentLight.palette()
-        }
+        self.theme.palette
     }
 
     pub fn toast(&mut self, msg: String) {
@@ -1705,12 +1721,30 @@ impl App {
                 }
                 Action::Draft(d) => self.draft = d,
                 Action::ToggleDark => {
-                    self.cfg.dark = !self.cfg.dark;
-                    self.theme = if self.cfg.dark { Theme::dark() } else { Theme::light() };
+                    let next = if self.theme.dark {
+                        modernrust::ThemePreset::FluentLight
+                    } else {
+                        modernrust::ThemePreset::FluentDark
+                    };
+                    self.cfg.theme_id = next.id().to_string();
+                    self.cfg.dark = next.palette().dark;
+                    self.theme = Theme::from_preset(next);
                     self.theme.apply(ctx);
                     self.fonts_rev = self.fonts_rev.wrapping_add(1);
                     ctx.request_repaint();
                     self.save_config();
+                }
+                Action::SetTheme(preset) => {
+                    self.cfg.theme_id = preset.id().to_string();
+                    self.cfg.dark = preset.palette().dark;
+                    self.theme = Theme::from_preset(preset);
+                    self.theme.apply(ctx);
+                    self.fonts_rev = self.fonts_rev.wrapping_add(1);
+                    ctx.request_repaint();
+                    self.save_config();
+                }
+                Action::OpenDepManager => {
+                    self.dep_mgr.open_and_refresh(ctx);
                 }
                 Action::CheckForUpdates => {
                     self.start_update_check(true);
@@ -3471,7 +3505,10 @@ impl eframe::App for App {
                                     if ui
                                         .add_sized(
                                             vec2(ui.available_width(), 26.0),
-                                            egui::Button::new(RichText::new("Delete Text Block").color(Color32::from_rgb(185, 28, 28))),
+                                            egui::Button::new(
+                                                RichText::new("Delete Text Block")
+                                                    .color(self.theme.palette.role_color(modernrust::Role::Danger)),
+                                            ),
                                         )
                                         .clicked()
                                     {
@@ -3723,7 +3760,7 @@ impl eframe::App for App {
                 .fixed_pos(pos2(cr.min.x.max(20.0), cr.max.y + 6.0))
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(if th.dark { Color32::from_rgb(40, 42, 46) } else { Color32::WHITE })
+                        .fill(th.surface_elevated)
                         .corner_radius(8)
                         .stroke(Stroke::new(1.0, th.border))
                         .inner_margin(Margin::symmetric(10, 6))
@@ -3901,7 +3938,7 @@ impl eframe::App for App {
                 .anchor(egui::Align2::LEFT_BOTTOM, vec2(18.0, -36.0))
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(if th.dark { Color32::from_rgb(40, 42, 46) } else { Color32::WHITE })
+                        .fill(th.surface_elevated)
                         .corner_radius(16)
                         .stroke(Stroke::new(1.0, th.border))
                         .inner_margin(Margin::symmetric(12, 5))
@@ -3919,7 +3956,12 @@ impl eframe::App for App {
         });
         self.handle_cmds(cmds);
 
+        self.theme.apply(&ctx);
+        if let Some((title, msg, role)) = self.dep_mgr.poll() {
+            self.toasts.push(title, msg, role, now);
+        }
         dialogs::show(self, &ctx);
+        crate::deps::show_settings_window(self, &ctx);
         self.draw_doc_loading_overlay(&ctx, &th);
         self.splash.show(&ctx);
 
@@ -4002,6 +4044,7 @@ mod tests {
             doc_load: None,
             doc_load_queue: Vec::new(),
             splash: crate::splash::SplashState::new(false),
+            dep_mgr: crate::deps::DepManagerState::default(),
         };
 
         // Simulate fullscreen -> windowed -> narrow window resize sequence

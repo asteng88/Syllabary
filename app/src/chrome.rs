@@ -168,28 +168,76 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Tactile Light / Dark Theme Capsule
-                let (theme_ic, theme_lbl) = if self.cfg.dark {
-                    (Icon::Sun, "Light")
-                } else {
-                    (Icon::Moon, "Dark")
-                };
-                let (t_rect, t_resp) = ui.allocate_exact_size(vec2(66.0, 26.0), Sense::click());
-                let t_bg = if t_resp.hovered() { th.hover } else { th.surface_subtle };
-                ui.painter().rect_filled(t_rect, 13.0, t_bg);
-                ui.painter().rect_stroke(t_rect, 13.0, Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
-                let ic_r = egui::Rect::from_center_size(pos2(t_rect.min.x + 14.0, t_rect.center().y), vec2(14.0, 14.0));
-                icons::draw(ui.painter(), ic_r, theme_ic, th.icon, th.accent);
+                // Top-level ⚙ Settings & Dependency Manager button
+                let (set_rect, set_resp) = ui.allocate_exact_size(vec2(82.0, 26.0), Sense::click());
+                let set_bg = if set_resp.hovered() { th.hover } else { th.surface_subtle };
+                ui.painter().rect_filled(set_rect, 13.0, set_bg);
+                ui.painter().rect_stroke(set_rect, 13.0, Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+                let set_ic_r = egui::Rect::from_center_size(pos2(set_rect.min.x + 14.0, set_rect.center().y), vec2(14.0, 14.0));
+                modernrust::icons::draw(ui.painter(), set_ic_r, modernrust::Icon::Settings, th.icon, th.accent);
                 ui.painter().text(
-                    pos2(t_rect.min.x + 25.0, t_rect.center().y),
+                    pos2(set_rect.min.x + 25.0, set_rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    theme_lbl,
+                    "Settings",
                     FontId::proportional(12.0),
                     th.text,
                 );
-                if t_resp.on_hover_text("Switch between Light and Dark studio themes").clicked() {
-                    self.act(Action::ToggleDark);
+                if set_resp.on_hover_text("Open Settings & Dependency Manager").clicked() {
+                    self.act(Action::OpenDepManager);
                 }
+
+                // Unified 11-Theme Switcher Capsule
+                let cur_preset = self.theme.preset;
+                let theme_lbl = cur_preset.label();
+                let capsule_w = (theme_lbl.len() as f32 * 6.8 + 34.0).clamp(84.0, 138.0);
+                let (t_rect, t_resp) = ui.allocate_exact_size(vec2(capsule_w, 26.0), Sense::click());
+                let t_bg = if t_resp.hovered() { th.hover } else { th.surface_subtle };
+                ui.painter().rect_filled(t_rect, 13.0, t_bg);
+                ui.painter().rect_stroke(t_rect, 13.0, Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+                let dot_c = pos2(t_rect.min.x + 13.0, t_rect.center().y);
+                ui.painter().circle_filled(dot_c, 5.0, th.accent);
+                ui.painter().text(
+                    pos2(t_rect.min.x + 24.0, t_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    theme_lbl,
+                    FontId::proportional(11.8),
+                    th.text,
+                );
+                let t_resp = t_resp.on_hover_text("Switch among all 11 unified ModernUI themes");
+                egui::Popup::menu(&t_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(170.0);
+                        for &preset in modernrust::ThemePreset::ALL {
+                            let is_cur = preset == cur_preset;
+                            let p = preset.palette();
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(160.0), 26.0), Sense::click());
+                            if resp.hovered() || is_cur {
+                                ui.painter().rect_filled(
+                                    r,
+                                    6.0,
+                                    if is_cur { th.accent_soft } else { th.hover },
+                                );
+                            }
+                            ui.painter().circle_filled(pos2(r.min.x + 12.0, r.center().y), 4.8, p.primary);
+                            ui.painter().circle_stroke(pos2(r.min.x + 12.0, r.center().y), 4.8, Stroke::new(1.0, p.bg));
+                            ui.painter().text(
+                                pos2(r.min.x + 24.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                preset.label(),
+                                FontId::proportional(12.0),
+                                if is_cur { th.accent } else { th.text },
+                            );
+                            if is_cur {
+                                let ck = egui::Rect::from_center_size(pos2(r.max.x - 12.0, r.center().y), vec2(12.0, 12.0));
+                                modernrust::icons::draw(ui.painter(), ck, modernrust::Icon::Check, th.accent, th.accent);
+                            }
+                            if resp.clicked() {
+                                self.act(Action::SetTheme(preset));
+                                ui.close();
+                            }
+                        }
+                    });
 
                 // Mode selector pill (Editing / Suggesting / Viewing)
                 if let Some(pdf_mode @ (crate::editor::PdfMode::Read | crate::editor::PdfMode::Edit)) = self.tab_ref().pdf_mode() {
@@ -2127,7 +2175,7 @@ impl App {
                 ui.label(RichText::new("No open comments or suggested edits.\nSelect text and press Ctrl+Alt+M to add a comment, or switch to Suggesting mode.").weak().size(12.0));
             }
             for cm in active_list {
-                let card_bg = if th.dark { Color32::from_rgb(38, 41, 46) } else { Color32::WHITE };
+                let card_bg = th.surface_elevated;
                 Frame::new()
                     .fill(card_bg)
                     .corner_radius(8)
@@ -2261,7 +2309,7 @@ impl App {
             egui::ScrollArea::vertical().id_salt("history-pane-scroll").auto_shrink([false, false]).show(ui, |ui| {
                 for (i, v) in versions.iter().enumerate().rev() {
                     let selected = i == self.history_sel_idx;
-                    let card_bg = if th.dark { Color32::from_rgb(38, 41, 46) } else { Color32::WHITE };
+                    let card_bg = th.surface_elevated;
                     let stroke = if selected { Stroke::new(1.5, th.accent) } else { Stroke::new(1.0, th.border) };
                     let resp = Frame::new()
                         .fill(card_bg)
@@ -2736,7 +2784,7 @@ impl App {
                                         RichText::new("Default")
                                             .size(10.5)
                                             .strong()
-                                            .color(Color32::from_rgb(25, 135, 84)),
+                                            .color(mr.role_color(modernrust::Role::Success)),
                                     );
                                 });
                             }
@@ -2772,13 +2820,14 @@ impl App {
             });
 
             if let Some((ok, msg)) = &status_msg {
-                let accent = if *ok {
-                    Color32::from_rgb(25, 135, 84)
+                let role = if *ok {
+                    modernrust::Role::Success
                 } else {
-                    Color32::from_rgb(196, 43, 28)
+                    modernrust::Role::Danger
                 };
+                let accent = mr.role_color(role);
                 egui::Frame::new()
-                    .fill(accent.gamma_multiply(0.12))
+                    .fill(mr.role_subtle_bg(role))
                     .stroke(Stroke::new(1.0, accent.gamma_multiply(0.6)))
                     .corner_radius(6.0)
                     .inner_margin(Margin::symmetric(8, 6))
@@ -2810,13 +2859,41 @@ impl App {
 
             ui.add_space(6.0);
             ui.label(RichText::new("VIEW & APPEARANCE").size(11.0).color(th.accent).strong());
-            ui.checkbox(&mut cfg.dark, "Dark theme");
-            ui.checkbox(&mut cfg.margin_guides, "Show margin guides on the page");
+            let mut picked_theme: Option<modernrust::ThemePreset> = None;
+            egui::ComboBox::from_id_salt("settings-pane-theme-combo")
+                .selected_text(self.theme.preset.label())
+                .show_ui(ui, |ui| {
+                    for &preset in modernrust::ThemePreset::ALL {
+                        if ui.selectable_label(self.theme.preset == preset, preset.label()).clicked() {
+                            picked_theme = Some(preset);
+                        }
+                    }
+                });
+            if let Some(p) = picked_theme {
+                self.act(Action::SetTheme(p));
+                cfg.dark = p.palette().dark;
+            }
+            modernrust::fluent_switch(ui, &mr, "Show margin guides on the page", &mut cfg.margin_guides);
+            modernrust::fluent_switch(ui, &mr, "Show splash screen at startup", &mut cfg.show_splash);
             ui.horizontal(|ui| {
                 ui.label("Cursor:");
                 ui.selectable_value(&mut cfg.block_cursor, false, "Line cursor");
                 ui.selectable_value(&mut cfg.block_cursor, true, "Block cursor");
             });
+
+            ui.add_space(6.0);
+            if modernrust::modern_button(
+                ui,
+                &mr,
+                "Dependency Manager…",
+                modernrust::Role::Secondary,
+                modernrust::ButtonVariant::Outline,
+                Some(modernrust::Icon::Settings),
+            )
+            .clicked()
+            {
+                self.act(Action::OpenDepManager);
+            }
 
             ui.add_space(6.0);
             ui.label(RichText::new("TIMED SAVE").size(11.0).color(th.accent).strong());
@@ -2849,7 +2926,8 @@ impl App {
             || cfg.live_word_count != self.cfg.live_word_count
             || cfg.autosave_min != self.cfg.autosave_min
             || cfg.shortcut_preset != self.cfg.shortcut_preset
-            || cfg.assoc_extensions != self.cfg.assoc_extensions;
+            || cfg.assoc_extensions != self.cfg.assoc_extensions
+            || cfg.show_splash != self.cfg.show_splash;
         if changed {
             self.cfg.margin_guides = cfg.margin_guides;
             self.cfg.block_cursor = cfg.block_cursor;
@@ -2861,6 +2939,7 @@ impl App {
             self.cfg.autosave_min = cfg.autosave_min;
             self.cfg.shortcut_preset = cfg.shortcut_preset;
             self.cfg.assoc_extensions = cfg.assoc_extensions;
+            self.cfg.show_splash = cfg.show_splash;
             self.save_config();
         }
         if apply_assoc {

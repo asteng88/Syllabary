@@ -1,6 +1,6 @@
 [package]
 name = "syllabary"
-version = "0.2.8"
+version = "0.3.0"
 edition = "2021"
 
 [[bin]]
@@ -8,8 +8,11 @@ name = "syllabary"
 path = "src/main.rs"
 
 [dependencies]
+egui = "0.37"
 eframe = "0.37"
-modernrust = { path = "../../ModernRust" }
+# Local monorepo dev path (works on Windows & WSL2).
+# For remote builds once mirrored: modernrust = { git = "https://github.com/asteng88/ModernRust.git" }
+modernrust = { path = "../../ModernUI/packages/modernrust" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.17"

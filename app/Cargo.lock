@@ -3862,12 +3862,13 @@ dependencies = [
 
 [[package]]
 name = "syllabary"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "crc32fast",
  "dirs",
  "eframe",
+ "egui",
  "embed-resource",
  "hayro",
  "image",

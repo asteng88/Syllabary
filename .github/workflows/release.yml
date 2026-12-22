@@ -1,0 +1,213 @@
+name: Release Build (Windows, Linux, macOS)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'VERSION'
+      - 'app/Cargo.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check Version Bump
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect new version
+        id: ver
+        shell: bash
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch triggered for ${TAG}."
+          elif git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "Tag ${TAG} already exists; skipping release build."
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "New version detected: ${TAG} — starting cross-platform release build."
+          fi
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x86_64
+            os: windows-latest
+            artifact: syllabary-windows-x86_64.exe
+          - label: Linux x86_64
+            os: ubuntu-latest
+            artifact: syllabary-linux-x86_64
+          - label: macOS arm64
+            os: macos-latest
+            artifact: syllabary-macos-arm64.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app -> target
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libssl-dev \
+            libasound2-dev
+
+      - name: Point modernrust to remote GitHub repository for CI
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          cargo_toml = Path("app/Cargo.toml")
+          text = cargo_toml.read_text(encoding="utf-8")
+          updated = re.sub(
+              r'modernrust\s*=\s*\{\s*path\s*=\s*"[^"]+"\s*\}',
+              'modernrust = { git = "https://github.com/asteng88/ModernRust.git" }',
+              text,
+          )
+          cargo_toml.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Build release binary
+        working-directory: app
+        run: cargo build --release
+
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item app/target/release/syllabary.exe dist/${{ matrix.artifact }}
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp app/target/release/syllabary "dist/${{ matrix.artifact }}"
+          chmod +x "dist/${{ matrix.artifact }}"
+
+      - name: Package macOS .app and .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          mkdir -p dist/Syllabary.app/Contents/MacOS dist/Syllabary.app/Contents/Resources
+          cp app/target/release/syllabary dist/Syllabary.app/Contents/MacOS/syllabary
+          chmod +x dist/Syllabary.app/Contents/MacOS/syllabary
+
+          cat > dist/Syllabary.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Syllabary</string>
+            <key>CFBundleDisplayName</key>
+            <string>Syllabary</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.station88retro.syllabary</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>syllabary</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          hdiutil create \
+            -volname "Syllabary ${APP_VERSION}" \
+            -srcfolder dist/Syllabary.app \
+            -ov -format UDZO \
+            "dist/${{ matrix.artifact }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - check-version
+      - build
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: Syllabary ${{ needs.check-version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: release-assets/*

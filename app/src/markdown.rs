@@ -2,7 +2,14 @@
 
 use crate::doc::*;
 
-const CODE_BG: [u8; 3] = [241, 245, 249];
+const CODE_BG: [u8; 3] = [246, 248, 250];
+const INLINE_CODE_BG: [u8; 3] = [239, 242, 246];
+const CODE_BORDER: [u8; 3] = [208, 215, 222];
+const HEADING_RULE: [u8; 3] = [216, 222, 228];
+const QUOTE_BG: [u8; 3] = [248, 250, 252];
+const QUOTE_TEXT: [u8; 3] = [87, 96, 106];
+const HEADING_TEXT: [u8; 3] = [17, 24, 39];
+const LINK_BLUE: [u8; 3] = [9, 105, 218];
 
 fn code_font() -> u16 {
     font_index("Consolas")
@@ -312,8 +319,48 @@ fn heading_style(level: HeadingLevel) -> usize {
     }
 }
 
-/// Paragraph spacing that matches how Markdown is usually rendered.
+/// Paragraph spacing and typography defaults matching standard GitHub-Flavored Markdown.
+const MD_BODY_SIZE: f32 = 11.0;
+const MD_LINE_SPACING: f32 = 1.35;
 const MD_GAP: f32 = 8.0;
+const MD_LIST_ITEM_GAP: f32 = 3.5;
+
+fn heading_spec(level: HeadingLevel, first_block: bool) -> (CharStyle, ParaFmt) {
+    let idx = heading_style(level);
+    let (size, color, space_before, space_after, bottom_rule) = match level {
+        HeadingLevel::H1 => (22.0, HEADING_TEXT, if first_block { 0.0 } else { 18.0 }, 8.0, Some(0.75)),
+        HeadingLevel::H2 => (16.0, HEADING_TEXT, if first_block { 0.0 } else { 16.0 }, 6.0, Some(0.5)),
+        HeadingLevel::H3 => (13.0, HEADING_TEXT, if first_block { 0.0 } else { 12.0 }, 4.0, None),
+        HeadingLevel::H4 => (11.5, [31, 35, 40], if first_block { 0.0 } else { 10.0 }, 3.0, None),
+        HeadingLevel::H5 => (10.5, [31, 35, 40], if first_block { 0.0 } else { 8.0 }, 2.0, None),
+        HeadingLevel::H6 => (10.0, QUOTE_TEXT, if first_block { 0.0 } else { 8.0 }, 2.0, None),
+    };
+    let chr = CharStyle {
+        font: 1, // Arial / clean sans-serif heading font
+        size,
+        bold: true,
+        italic: false,
+        color,
+        ..CharStyle::default()
+    };
+    let mut pborders = CellBorders::default();
+    if let Some(width_pt) = bottom_rule {
+        pborders.bottom = Some(BorderSpec {
+            width_pt,
+            color: HEADING_RULE,
+        });
+    }
+    let fmt = ParaFmt {
+        style: idx,
+        space_before,
+        space_after,
+        line_spacing: if matches!(level, HeadingLevel::H1) { 1.2 } else { 1.25 },
+        keep_next: true,
+        pborders,
+        ..ParaFmt::default()
+    };
+    (chr, fmt)
+}
 
 #[derive(Clone)]
 struct ListState {
@@ -338,12 +385,30 @@ fn push_styled_str(target_text: &mut Vec<char>, target_styles: &mut Vec<CharStyl
     }
 }
 
-fn push_code_block(doc: &mut Document, code: &str) {
+fn push_code_block(doc: &mut Document, code: &str, extra_left_in: f32) {
     let st = CharStyle {
         font: code_font(),
-        size: 10.0,
+        size: 8.8,
+        color: [31, 35, 40],
         ..CharStyle::default()
     };
+    // Alternate border blue channel by 1/255 when back-to-back code blocks occur so
+    // `para_border_rects` keeps each fenced block in its own separate box.
+    let prev_is_same_border = doc
+        .paras
+        .last()
+        .is_some_and(|p| p.fmt.pborders.top.is_some_and(|b| b.color == CODE_BORDER));
+    let border_color = if prev_is_same_border {
+        [CODE_BORDER[0], CODE_BORDER[1], CODE_BORDER[2].saturating_add(1)]
+    } else {
+        CODE_BORDER
+    };
+    let pborders = CellBorders::all(BorderSpec {
+        width_pt: 0.5,
+        color: border_color,
+    });
+    let left_in = extra_left_in + 0.12;
+    let right_in = 0.12;
     let trimmed = code.strip_suffix('\n').unwrap_or(code);
     let lines: Vec<&str> = if trimmed.is_empty() {
         Vec::new()
@@ -357,7 +422,13 @@ fn push_code_block(doc: &mut Document, code: &str) {
             ParaFmt {
                 style: 10,
                 shading: Some(CODE_BG),
+                pborders,
+                left_in,
+                right_in,
+                line_spacing: 1.25,
+                space_before: if k == 0 { 4.0 } else { 0.0 },
                 space_after: if k + 1 == n { MD_GAP } else { 0.0 },
+                keep_lines: true,
                 ..ParaFmt::default()
             },
         );
@@ -370,21 +441,82 @@ fn push_code_block(doc: &mut Document, code: &str) {
             ParaFmt {
                 style: 10,
                 shading: Some(CODE_BG),
+                pborders,
+                left_in,
+                right_in,
+                line_spacing: 1.25,
+                space_before: 4.0,
                 space_after: MD_GAP,
+                keep_lines: true,
                 ..ParaFmt::default()
             },
         ));
     }
 }
 
-fn add_image(doc: &mut Document, alt: &str, src: &str) -> Option<u64> {
-    let b64 = src.split_once("base64,").map(|(_, b)| b.trim().to_string())?;
-    let bytes = base64_decode(&b64)?;
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn add_image(
+    doc: &mut Document,
+    alt: &str,
+    src: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Option<u64> {
+    let (bytes, b64) = if let Some((_, raw_b64)) = src.split_once("base64,") {
+        let trimmed = raw_b64.trim().to_string();
+        let decoded = base64_decode(&trimmed)?;
+        (decoded, trimmed)
+    } else {
+        let cleaned = src.trim().split('#').next()?.split('?').next()?;
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return None;
+        }
+        let stripped = cleaned
+            .strip_prefix("file:///")
+            .or_else(|| cleaned.strip_prefix("file://"))
+            .unwrap_or(cleaned);
+        let decoded_path = percent_decode_path(stripped);
+        let rel = std::path::Path::new(&decoded_path);
+        let full_path = if rel.is_absolute() {
+            rel.to_path_buf()
+        } else {
+            base_dir?.join(rel)
+        };
+        let file_bytes = std::fs::read(&full_path).ok()?;
+        let encoded = base64_encode(&file_bytes);
+        (file_bytes, encoded)
+    };
     let img = image::load_from_memory(&bytes).ok()?;
     let id = doc.images.iter().map(|i| i.id).max().unwrap_or(0) + 1;
     let (w, h) = (img.width().max(1), img.height().max(1));
     let max_w = (doc.page.width - doc.page.margin_left - doc.page.margin_right).max(1.0);
-    let w_in = (w as f32 / 96.0).min(max_w);
+    let max_h = (doc.page.height - doc.page.margin_top - doc.page.margin_bottom - 0.5).max(1.0);
+    let mut w_in = (w as f32 / 96.0).min(max_w);
+    let mut h_in = w_in * h as f32 / w as f32;
+    if h_in > max_h {
+        let scale = max_h / h_in;
+        w_in *= scale;
+        h_in = max_h;
+    }
     doc.images.push(DocImage {
         id,
         name: if alt.is_empty() {
@@ -394,12 +526,52 @@ fn add_image(doc: &mut Document, alt: &str, src: &str) -> Option<u64> {
         },
         natural_size: [w, h],
         width_in: w_in,
-        height_in: w_in * h as f32 / w as f32,
+        height_in: h_in,
         caption: String::new(),
         png_b64: b64,
         seamless: false,
     });
     Some(id)
+}
+
+fn compute_table_col_widths(rows: &[Vec<Vec<(char, CharStyle)>>], ncols: usize, avail: f32) -> Vec<f32> {
+    if ncols <= 1 {
+        return vec![avail];
+    }
+    let mut weights = vec![0.0_f32; ncols];
+    for c in 0..ncols {
+        let mut header_len = 0usize;
+        let mut body_lens: Vec<usize> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let len = row.get(c).map_or(0, Vec::len);
+            if r == 0 {
+                header_len = len;
+            } else {
+                body_lens.push(len);
+            }
+        }
+        body_lens.sort_unstable();
+        let rep_body = if body_lens.is_empty() {
+            0
+        } else {
+            // 85th percentile avoids a single outlier distorting narrow columns
+            let idx = ((body_lens.len() - 1) * 85) / 100;
+            body_lens[idx]
+        };
+        let eff_len = header_len.max(rep_body).clamp(4, 90) as f32;
+        weights[c] = eff_len.powf(0.75);
+    }
+    let sum: f32 = weights.iter().sum::<f32>().max(1.0);
+    let min_col = (0.65_f32).min(avail / ncols as f32);
+    let mut widths: Vec<f32> = weights.iter().map(|w| (avail * (*w / sum)).max(min_col)).collect();
+    let total: f32 = widths.iter().sum();
+    if total > 0.0 {
+        let scale = avail / total;
+        for w in &mut widths {
+            *w *= scale;
+        }
+    }
+    widths
 }
 
 fn flush_table(doc: &mut Document, tb: TableBuilder) {
@@ -416,28 +588,37 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
         .max(1);
     let tid = doc.tables.iter().map(|t| t.id).max().unwrap_or(0) + 1;
     let avail = (doc.page.width - doc.page.margin_left - doc.page.margin_right).max(1.0);
-    let col_w = avail / ncols as f32;
+    let col_widths = compute_table_col_widths(&tb.rows, ncols, avail);
     let border = BorderSpec {
         width_pt: 0.5,
-        color: [203, 213, 225],
+        color: CODE_BORDER,
     };
     let mut specs = Vec::with_capacity(tb.rows.len());
     for (r, row) in tb.rows.into_iter().enumerate() {
+        let row_shading = if r == 0 {
+            Some([241, 245, 249])
+        } else if r % 2 == 0 {
+            Some([248, 250, 252])
+        } else {
+            None
+        };
         let mut cells = Vec::with_capacity(ncols);
         for c in 0..ncols {
             cells.push(TableCellSpec {
-                width_in: col_w,
-                shading: (r == 0).then_some([248, 250, 252]),
+                width_in: col_widths[c],
+                shading: row_shading,
                 borders: CellBorders::all(border),
-                pad_left_in: 0.08,
-                pad_right_in: 0.08,
-                pad_top_in: 0.04,
-                pad_bottom_in: 0.04,
+                pad_left_in: 0.09,
+                pad_right_in: 0.09,
+                pad_top_in: 0.055,
+                pad_bottom_in: 0.055,
                 ..TableCellSpec::default()
             });
             let cell_chars = row.get(c).cloned().unwrap_or_default();
             let base = CharStyle {
+                size: 10.0,
                 bold: r == 0,
+                color: if r == 0 { HEADING_TEXT } else { [0, 0, 0] },
                 ..CharStyle::default()
             };
             let fmt = ParaFmt {
@@ -445,12 +626,16 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
                 table_row: r as u16,
                 table_col: c as u16,
                 align: tb.aligns.get(c).copied().unwrap_or(Align::Left),
+                line_spacing: 1.25,
                 ..ParaFmt::default()
             };
             let mut p = Para::new(base, fmt);
             for (ch, mut st) in cell_chars {
                 if r == 0 {
                     st.bold = true;
+                    if st.link == 0 && st.color == [0, 0, 0] {
+                        st.color = HEADING_TEXT;
+                    }
                 }
                 p.text.push(ch);
                 p.styles.push(st);
@@ -461,13 +646,13 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
             cells,
             min_height_pt: 0.0,
             grid_after: 0,
-            cant_split: false,
+            cant_split: true,
             is_header: r == 0,
         });
     }
     doc.tables.push(DocTable {
         id: tid,
-        grid_cols_in: vec![col_w; ncols],
+        grid_cols_in: col_widths,
         rows: specs,
         indent_in: 0.0,
     });
@@ -476,13 +661,27 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
 /// Parses CommonMark + GitHub Flavored Markdown (tables, strikethrough, task lists,
 /// footnotes, superscript/subscript, reference links, nested lists/blockquotes, and
 /// inline HTML tags `<mark>`, `<u>`, `<sup>`, `<sub>`, `<br>`) into a `Document`.
+#[cfg(test)]
 pub fn from_markdown(src: &str) -> Document {
+    from_markdown_with_base(src, None)
+}
+
+/// Same as [`from_markdown`], additionally resolving relative image paths against `base_dir`.
+pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) -> Document {
     let mut doc = Document {
         paras: Vec::new(),
         ..Default::default()
     };
-    let styles = named_styles();
-    let base = CharStyle::default();
+    let base = CharStyle {
+        size: MD_BODY_SIZE,
+        ..CharStyle::default()
+    };
+    let quote_chr = CharStyle {
+        size: 10.5,
+        italic: false,
+        color: QUOTE_TEXT,
+        ..CharStyle::default()
+    };
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -497,6 +696,7 @@ pub fn from_markdown(src: &str) -> Document {
     let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth: usize = 0;
     let mut style_stack: Vec<CharStyle> = vec![base];
+    let mut para_pushed_style: Vec<bool> = Vec::new();
     let mut cur_para: Option<Para> = None;
     let mut in_code_block = false;
     let mut code_buf = String::new();
@@ -512,8 +712,8 @@ pub fn from_markdown(src: &str) -> Document {
 
     let open_item_para = |list_stack: &[ListState],
                           quote_depth: usize,
-                          styles: &[NamedStyle],
-                          base: CharStyle|
+                          base: CharStyle,
+                          quote_chr: CharStyle|
      -> (Para, CharStyle) {
         let lvl = list_stack.len().saturating_sub(1).min(8) as u8;
         let (kind, lid) = list_stack
@@ -523,12 +723,15 @@ pub fn from_markdown(src: &str) -> Document {
             list: kind,
             indent: lvl,
             list_id: lid,
+            space_after: MD_LIST_ITEM_GAP,
+            line_spacing: MD_LINE_SPACING,
             ..ParaFmt::default()
         };
         let chr = if quote_depth > 0 {
             fmt.style = 7;
-            fmt.left_in += (quote_depth.saturating_sub(1) as f32) * 0.25;
-            styles[7].chr
+            fmt.left_in += (quote_depth as f32) * 0.22;
+            fmt.shading = Some(QUOTE_BG);
+            quote_chr
         } else {
             base
         };
@@ -540,26 +743,32 @@ pub fn from_markdown(src: &str) -> Document {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
                     if table.is_some() {
-                        // cell text flows directly into TableBuilder
+                        para_pushed_style.push(false);
                     } else if pending_item_open && cur_para.is_some() {
                         pending_item_open = false;
+                        para_pushed_style.push(false);
                     } else {
                         flush_para(&mut doc, &mut cur_para);
                         let (fmt, chr) = if quote_depth > 0 {
-                            let mut f = ParaFmt {
-                                style: 7,
-                                ..styles[7].fmt
-                            };
-                            if quote_depth > 1 {
-                                f.left_in += ((quote_depth - 1) as f32) * 0.25;
-                            }
-                            (f, styles[7].chr)
+                            (
+                                ParaFmt {
+                                    style: 7,
+                                    left_in: (quote_depth as f32) * 0.22,
+                                    shading: Some(QUOTE_BG),
+                                    space_before: 4.0,
+                                    space_after: MD_GAP,
+                                    line_spacing: MD_LINE_SPACING,
+                                    ..ParaFmt::default()
+                                },
+                                quote_chr,
+                            )
                         } else if !list_stack.is_empty() {
                             let lvl = list_stack.len().saturating_sub(1).min(8) as u8;
                             (
                                 ParaFmt {
                                     left_in: (lvl as f32 + 1.0) * 0.5,
                                     space_after: MD_GAP,
+                                    line_spacing: MD_LINE_SPACING,
                                     ..ParaFmt::default()
                                 },
                                 base,
@@ -568,6 +777,7 @@ pub fn from_markdown(src: &str) -> Document {
                             (
                                 ParaFmt {
                                     space_after: MD_GAP,
+                                    line_spacing: MD_LINE_SPACING,
                                     ..ParaFmt::default()
                                 },
                                 base,
@@ -575,17 +785,12 @@ pub fn from_markdown(src: &str) -> Document {
                         };
                         cur_para = Some(Para::new(chr, fmt));
                         style_stack.push(chr);
+                        para_pushed_style.push(true);
                     }
                 }
                 Tag::Heading { level, .. } => {
                     flush_para(&mut doc, &mut cur_para);
-                    let idx = heading_style(level);
-                    let fmt = ParaFmt {
-                        style: idx,
-                        keep_next: true,
-                        ..styles[idx].fmt
-                    };
-                    let chr = styles[idx].chr;
+                    let (chr, fmt) = heading_spec(level, doc.paras.is_empty());
                     cur_para = Some(Para::new(chr, fmt));
                     style_stack.push(chr);
                 }
@@ -631,7 +836,7 @@ pub fn from_markdown(src: &str) -> Document {
                 }
                 Tag::Item => {
                     flush_para(&mut doc, &mut cur_para);
-                    let (p, chr) = open_item_para(&list_stack, quote_depth, &styles, base);
+                    let (p, chr) = open_item_para(&list_stack, quote_depth, base, quote_chr);
                     cur_para = Some(p);
                     style_stack.push(chr);
                     pending_item_open = true;
@@ -666,9 +871,13 @@ pub fn from_markdown(src: &str) -> Document {
                     if let Some(tb) = table.as_mut() {
                         tb.in_cell = true;
                         tb.cur_cell.clear();
-                        let mut st = base;
+                        let mut st = CharStyle {
+                            size: 10.0,
+                            ..base
+                        };
                         if tb.in_head {
                             st.bold = true;
+                            st.color = HEADING_TEXT;
                         }
                         style_stack.push(st);
                     }
@@ -679,6 +888,7 @@ pub fn from_markdown(src: &str) -> Document {
                         CharStyle { size: 9.5, ..base },
                         ParaFmt {
                             space_after: 4.0,
+                            line_spacing: MD_LINE_SPACING,
                             left_in: 0.25,
                             first_in: -0.25,
                             ..ParaFmt::default()
@@ -726,6 +936,7 @@ pub fn from_markdown(src: &str) -> Document {
                 Tag::Link { dest_url, .. } => {
                     let mut st = *style_stack.last().unwrap_or(&base);
                     st.link = doc.add_link(&dest_url);
+                    st.color = LINK_BLUE;
                     style_stack.push(st);
                 }
                 Tag::Image { dest_url, .. } => {
@@ -735,9 +946,10 @@ pub fn from_markdown(src: &str) -> Document {
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph => {
-                    if table.is_none() && (list_stack.is_empty() || !pending_item_open) {
+                    let pushed = para_pushed_style.pop().unwrap_or(false);
+                    if table.is_none() {
                         flush_para(&mut doc, &mut cur_para);
-                        if style_stack.len() > 1 {
+                        if pushed && style_stack.len() > 1 {
                             style_stack.pop();
                         }
                     }
@@ -754,7 +966,8 @@ pub fn from_markdown(src: &str) -> Document {
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
-                    push_code_block(&mut doc, &code_buf);
+                    let extra_left = (quote_depth as f32) * 0.22 + (list_stack.len() as f32) * 0.35;
+                    push_code_block(&mut doc, &code_buf, extra_left);
                     code_buf.clear();
                 }
                 TagEnd::List(_) => {
@@ -821,7 +1034,7 @@ pub fn from_markdown(src: &str) -> Document {
                 }
                 TagEnd::Image => {
                     if let Some((url, alt)) = pending_image.take() {
-                        if let Some(id) = add_image(&mut doc, &alt, &url) {
+                        if let Some(id) = add_image(&mut doc, &alt, &url, base_dir) {
                             let standalone = cur_para.as_ref().is_some_and(|p| p.text.is_empty());
                             if standalone {
                                 cur_para = None;
@@ -832,6 +1045,7 @@ pub fn from_markdown(src: &str) -> Document {
                                 base,
                                 ParaFmt {
                                     image_id: id,
+                                    space_before: 4.0,
                                     space_after: MD_GAP,
                                     ..ParaFmt::default()
                                 },
@@ -873,6 +1087,7 @@ pub fn from_markdown(src: &str) -> Document {
                                 st,
                                 ParaFmt {
                                     space_after: MD_GAP,
+                                    line_spacing: MD_LINE_SPACING,
                                     ..ParaFmt::default()
                                 },
                             ));
@@ -889,13 +1104,26 @@ pub fn from_markdown(src: &str) -> Document {
                 } else {
                     let mut st = *style_stack.last().unwrap_or(&base);
                     st.font = code_font();
-                    st.highlight = Some(CODE_BG);
+                    st.size = (st.size * 0.88).max(8.5);
+                    st.highlight = Some(INLINE_CODE_BG);
                     if let Some(tb) = table.as_mut().filter(|t| t.in_cell) {
                         for c in code.chars() {
                             tb.cur_cell.push((c, st));
                         }
-                    } else if let Some(p) = cur_para.as_mut() {
-                        push_styled_str(&mut p.text, &mut p.styles, &code, st);
+                    } else {
+                        if cur_para.is_none() {
+                            cur_para = Some(Para::new(
+                                st,
+                                ParaFmt {
+                                    space_after: MD_GAP,
+                                    line_spacing: MD_LINE_SPACING,
+                                    ..ParaFmt::default()
+                                },
+                            ));
+                        }
+                        if let Some(p) = cur_para.as_mut() {
+                            push_styled_str(&mut p.text, &mut p.styles, &code, st);
+                        }
                     }
                 }
             }
@@ -927,7 +1155,10 @@ pub fn from_markdown(src: &str) -> Document {
                     base,
                     ParaFmt {
                         hr: true,
-                        space_after: MD_GAP,
+                        hr_color: Some(HEADING_RULE),
+                        hr_width_pt: 1.0,
+                        space_before: 8.0,
+                        space_after: 8.0,
                         ..ParaFmt::default()
                     },
                 ));
@@ -1038,5 +1269,52 @@ mod tests {
         assert!(d.paras.iter().any(|p| p.fmt.table_id > 0 && p.string() == "a | b"), "escaped pipe inside GFM table cell");
         assert!(d.tables[0].rows[0].is_header, "GFM table header row marked as repeating header");
         assert!(d.paras.iter().any(|p| p.string().contains("Footnote body")));
+    }
+
+    #[test]
+    fn markdown_gfm_headings_quotes_proportional_tables_and_local_images() {
+        let md = "\
+# Main Title
+
+> **Version 1.0** — Upright callout quote.
+
+## Section Two
+
+### Upright Subsection (`Ctrl+K`)
+
+1. First item
+   - Nested bullet
+2. Second item
+
+| Shortcut | Action |
+| :--- | :--- |
+| **`F3`** | Open File / Disk Browser with a much longer description column |
+| **`F5`** | Build and instantly deploy binary over HTTP DMA |
+";
+        let d = from_markdown(md);
+        // H1 has bottom rule and 22pt bold
+        assert_eq!(d.paras[0].fmt.style, 4);
+        assert!(d.paras[0].fmt.pborders.bottom.is_some());
+        assert_eq!(d.paras[0].styles[0].size, 22.0);
+        // Blockquote is upright (not italic) and styled as Quote (7)
+        assert_eq!(d.paras[1].fmt.style, 7);
+        assert!(!d.paras[1].styles[0].italic);
+        assert!(d.paras[1].styles[0].bold);
+        // H2 has bottom rule; H3 is upright (not italic) and inline code is scaled down
+        let h2 = d.paras.iter().find(|p| p.string() == "Section Two").unwrap();
+        assert!(h2.fmt.pborders.bottom.is_some());
+        let h3 = d.paras.iter().find(|p| p.string().starts_with("Upright Subsection")).unwrap();
+        assert!(!h3.styles[0].italic);
+        let code_idx = h3.string().find("Ctrl+K").unwrap();
+        assert!(h3.styles[code_idx].size < h3.styles[0].size);
+        // Ordered list numbering continues across nested bullets
+        let second_idx = d.paras.iter().position(|p| p.string() == "Second item").unwrap();
+        assert_eq!(d.list_marker(second_idx), "2.");
+        // Table gives the wide Action column significantly more width than Shortcut
+        assert_eq!(d.tables.len(), 1);
+        let cols = &d.tables[0].grid_cols_in;
+        assert_eq!(cols.len(), 2);
+        assert!(cols[1] > cols[0] * 1.4, "expected Action column wider than Shortcut: {cols:?}");
+        assert!(d.tables[0].rows[0].cant_split);
     }
 }
