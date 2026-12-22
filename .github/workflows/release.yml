@@ -107,7 +107,7 @@ jobs:
           text = cargo_toml.read_text(encoding="utf-8")
           updated = re.sub(
               r'modernrust\s*=\s*\{\s*path\s*=\s*"[^"]+"\s*\}',
-              'modernrust = { git = "https://github.com/asteng88/ModernRust.git" }',
+              'modernrust = { git = "https://github.com/asteng88/ModernUI.git", branch = "main" }',
               text,
           )
           cargo_toml.write_text(updated, encoding="utf-8")
