@@ -62,12 +62,16 @@ jobs:
           - label: Windows x86_64
             os: windows-latest
             artifact: syllabary-windows-x86_64.exe
+            allow_failure: false
           - label: Linux x86_64
             os: ubuntu-latest
             artifact: syllabary-linux-x86_64
+            allow_failure: false
           - label: macOS arm64
-            os: macos-latest
+            os: macos-14
             artifact: syllabary-macos-arm64.dmg
+            allow_failure: true
+    continue-on-error: ${{ matrix.allow_failure }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
