@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: tag
@@ -49,7 +49,7 @@ jobs:
         run: |
           mkdir -p /tmp/arch-stage
           gh release download "$TAG" -R "${{ github.repository }}" \
-            --pattern 'syllabary-linux' \
+            --pattern 'syllabary-linux*' \
             --output "/tmp/arch-stage/syllabary-linux"
           curl -fsSL \
             "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz" \
