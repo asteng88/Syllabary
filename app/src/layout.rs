@@ -587,6 +587,402 @@ struct Shaped {
 /// Lays out `para.text[from..to]` in a column starting `row_x` from the column's left edge,
 /// resolving tab stops (left / center / right / decimal, with leaders) by iterative relayout.
 #[allow(clippy::too_many_arguments)]
+/// Builds a single-line `LayoutJob` for Smart Justification with per-space word-spacing
+/// delta (positive to expand, negative to shrink) and subtle inter-character tracking delta.
+#[allow(clippy::too_many_arguments)]
+fn build_smart_justified_line_job(
+    book: &FontBook,
+    para: &Para,
+    from: usize,
+    to: usize,
+    vis_end: usize,
+    word_space_delta: f32,
+    letter_space_delta: f32,
+    ppi: f32,
+    style_for: &dyn Fn(&CharStyle) -> CharStyle,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    if from >= to {
+        let s = if para.text.is_empty() {
+            para.end_style
+        } else {
+            para.style_at(from)
+        };
+        job.append(" ", 0.0, text_format(book, &style_for(&s), ppi));
+        return job;
+    }
+    let mut buf = String::new();
+    let mut cur: Option<(CharStyle, bool, i32)> = None;
+    let flush = |job: &mut LayoutJob, buf: &mut String, cur: &Option<(CharStyle, bool, i32)>| {
+        if buf.is_empty() {
+            return;
+        }
+        if let Some((s, small, extra_q)) = cur {
+            let mut tf = text_format(book, s, ppi);
+            if *small {
+                tf.font_id.size *= 0.8;
+            }
+            let extra = *extra_q as f32 / 1000.0;
+            tf.extra_letter_spacing = s.spacing_pt * ppi / 72.0 + extra;
+            job.append(buf, 0.0, tf);
+        }
+        buf.clear();
+    };
+    for i in from..to {
+        let raw = para.text[i];
+        let st = style_for(&para.styles[i]);
+        let mut ch = if raw == '\t' { ' ' } else { raw };
+        let mut small = false;
+        if st.caps != 0 && ch.is_lowercase() {
+            let mut up = ch.to_uppercase();
+            if let (Some(u), None) = (up.next(), up.next()) {
+                ch = u;
+                small = st.caps == 2;
+            }
+        }
+        let extra = if i >= vis_end {
+            0.0
+        } else if ch == ' ' {
+            word_space_delta
+        } else if i + 1 < vis_end {
+            letter_space_delta
+        } else {
+            0.0
+        };
+        let extra_q = (extra * 1000.0).round() as i32;
+        let key = (st, small, extra_q);
+        if cur != Some(key) {
+            flush(&mut job, &mut buf, &cur);
+            cur = Some(key);
+        }
+        buf.push(ch);
+    }
+    flush(&mut job, &mut buf, &cur);
+    job
+}
+
+#[derive(Clone, Copy)]
+struct WordToken {
+    start: usize,
+    end: usize,
+    sp_end: usize,
+    width: f32,
+    space_width: f32,
+}
+
+/// Knuth-Plass multi-line optimal line breaking (Paragraph Composer).
+/// Returns optimal `(line_start_char, line_end_char, visible_end_char)` tuples.
+fn knuth_plass_breaks(
+    tokens: &[WordToken],
+    first_w: f32,
+    rest_w: f32,
+    min_ratio: f32,
+    max_ratio: f32,
+) -> Vec<(usize, usize, usize)> {
+    let m = tokens.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut dp = vec![f64::INFINITY; m + 1];
+    let mut prev = vec![0usize; m + 1];
+    dp[0] = 0.0;
+
+    for i in 0..m {
+        if !dp[i].is_finite() {
+            continue;
+        }
+        let target_w = if i == 0 { first_w } else { rest_w };
+        let mut words_w = 0.0f32;
+        let mut spaces_w = 0.0f32;
+
+        for j in i..m {
+            words_w += tokens[j].width;
+            if j > i {
+                spaces_w += tokens[j - 1].space_width;
+            }
+            let nat_w = words_w + spaces_w;
+            let is_last = j + 1 == m;
+
+            let badness: f64 = if is_last {
+                if nat_w > target_w + 0.5 && j > i {
+                    // Allow slight shrinking on the last line if it avoids a tiny 1-word orphan
+                    if spaces_w > 0.0 && (target_w - words_w) / spaces_w >= min_ratio {
+                        let ratio = (target_w - words_w) / spaces_w;
+                        let dev = ((1.0 - ratio) / (1.0 - min_ratio).max(0.05)) as f64;
+                        dev.powi(3) * 80.0
+                    } else {
+                        break;
+                    }
+                } else if j == i && i > 0 {
+                    // Mild orphan penalty for a lonely single-word last line
+                    18.0
+                } else {
+                    0.0
+                }
+            } else if spaces_w > 0.0 {
+                let ratio = (target_w - words_w) / spaces_w;
+                if ratio < min_ratio {
+                    break;
+                }
+                if ratio >= min_ratio && ratio <= max_ratio {
+                    let denom = if ratio < 1.0 {
+                        (1.0 - min_ratio).max(0.05)
+                    } else {
+                        (max_ratio - 1.0).max(0.05)
+                    };
+                    let dev = ((ratio - 1.0).abs() / denom) as f64;
+                    dev.powi(3) * 100.0
+                } else if ratio > max_ratio {
+                    let over = ((ratio - max_ratio) / max_ratio.max(0.5)) as f64;
+                    100.0 + (over * 60.0).powi(2)
+                } else {
+                    let under = ((min_ratio - ratio) / min_ratio.max(0.2)) as f64;
+                    100.0 + (under * 80.0).powi(2)
+                }
+            } else {
+                // Single word on a non-last line: only use as a last resort when next word overflows
+                if nat_w > target_w && j > i {
+                    break;
+                }
+                1_000_000.0
+            };
+
+            let cost = dp[i] + badness + 10.0;
+            if cost < dp[j + 1] {
+                dp[j + 1] = cost;
+                prev[j + 1] = i;
+            }
+        }
+        // Safety fallback: if even a single giant word didn't reach i+1, force advance by 1
+        if !dp[i + 1].is_finite() {
+            dp[i + 1] = dp[i] + 100_000.0;
+            prev[i + 1] = i;
+        }
+    }
+
+    let mut ranges = Vec::new();
+    let mut cur = m;
+    while cur > 0 {
+        let start_tok = prev[cur];
+        let end_tok = cur - 1;
+        let line_start = tokens[start_tok].start;
+        let vis_end = tokens[end_tok].end;
+        let line_end = tokens[end_tok].sp_end;
+        ranges.push((line_start, line_end, vis_end));
+        cur = start_tok;
+    }
+    ranges.reverse();
+    ranges
+}
+
+/// Composes a justified paragraph using Knuth-Plass multi-line optimal breaking,
+/// word-space shrinking/expansion limits, and subtle letter-spacing balancing.
+#[allow(clippy::too_many_arguments)]
+fn compose_smart_justified_lines(
+    fonts: &mut egui::epaint::text::FontsView<'_>,
+    book: &FontBook,
+    para: &Para,
+    pi: usize,
+    base_x: f32,
+    first_x: f32,
+    left: f32,
+    first_w: f32,
+    rest_w: f32,
+    marker: &Option<Arc<Galley>>,
+    marker_x: f32,
+    ppi: f32,
+    line_h: &dyn Fn(f32) -> f32,
+    style_for: &dyn Fn(&CharStyle) -> CharStyle,
+) -> Option<Vec<Line>> {
+    let n = para.len();
+    if n == 0 {
+        return None;
+    }
+    let pt = ppi / 72.0;
+    let fmt = para.fmt;
+
+    // 1. Measure unwrapped character advances in one pass
+    let mut probe_job = build_job(book, para, 0, n, &[], ppi, style_for);
+    probe_job.wrap = TextWrapping {
+        max_width: f32::INFINITY,
+        ..Default::default()
+    };
+    probe_job.justify = false;
+    probe_job.keep_trailing_whitespace = true;
+    let probe = fonts.layout_job(probe_job);
+    let glyphs = &probe.rows.first()?.row.glyphs;
+    if glyphs.len() != n {
+        return None;
+    }
+
+    // 2. Tokenize into words + trailing spaces
+    let mut tokens: Vec<WordToken> = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        let start = idx;
+        let mut width = 0.0f32;
+        while idx < n && para.text[idx] != ' ' {
+            width += glyphs[idx].advance_width;
+            idx += 1;
+        }
+        let end = idx;
+        let mut space_width = 0.0f32;
+        while idx < n && para.text[idx] == ' ' {
+            space_width += glyphs[idx].advance_width;
+            idx += 1;
+        }
+        let sp_end = idx;
+        if end > start || sp_end > start {
+            tokens.push(WordToken {
+                start,
+                end,
+                sp_end,
+                width,
+                space_width,
+            });
+        }
+    }
+    if tokens.len() < 2 {
+        return None;
+    }
+
+    let min_ratio = (fmt.word_space_min.clamp(50, 100) as f32) / 100.0;
+    let max_ratio = (fmt.word_space_max.clamp(100, 250) as f32) / 100.0;
+    let max_letter_pct = fmt.letter_space_max.clamp(0, 10) as f32 / 100.0;
+
+    // 3. Globally optimal multi-line breaks
+    let breaks = knuth_plass_breaks(&tokens, first_w, rest_w, min_ratio, max_ratio);
+    if breaks.is_empty() {
+        return None;
+    }
+
+    // 4. Shape each optimal line with balanced word-spacing shrinking/expansion & subtle tracking
+    let total_rows = breaks.len();
+    let mut out = Vec::with_capacity(total_rows);
+    for (row_no, &(start, end, vis_end)) in breaks.iter().enumerate() {
+        let is_first = row_no == 0;
+        let is_last = row_no + 1 == total_rows;
+        let row_x = if is_first { first_x } else { left };
+        let target_w = if is_first { first_w } else { rest_w };
+
+        let mut nat_w = 0.0f32;
+        let mut n_sp = 0usize;
+        let mut sp_nat_total = 0.0f32;
+        let mut n_track = 0usize;
+        let mut font_sz_sum = 0.0f32;
+        let mut vis_count = 0usize;
+        for i in start..vis_end {
+            let adv = glyphs[i].advance_width;
+            nat_w += adv;
+            font_sz_sum += para.styles[i].size * pt;
+            vis_count += 1;
+            if para.text[i] == ' ' {
+                n_sp += 1;
+                sp_nat_total += adv;
+            } else if i + 1 < vis_end {
+                n_track += 1;
+            }
+        }
+
+        let (word_space_delta, letter_space_delta) = if is_last && nat_w <= target_w + 0.5 {
+            (0.0, 0.0)
+        } else {
+            let delta = target_w - nat_w;
+            let min_sp_delta = sp_nat_total * (min_ratio - 1.0);
+            let max_sp_delta = sp_nat_total * (max_ratio - 1.0);
+            let mut sp_alloc = if n_sp > 0 {
+                delta.clamp(min_sp_delta, max_sp_delta)
+            } else {
+                0.0
+            };
+            let mut rem = delta - sp_alloc;
+            let mut track_delta = 0.0f32;
+            if rem.abs() > 0.01 && n_track > 0 && max_letter_pct > 0.0 {
+                let avg_font_px = if vis_count > 0 {
+                    font_sz_sum / vis_count as f32
+                } else {
+                    12.0 * pt
+                };
+                let max_track = avg_font_px * max_letter_pct;
+                let max_total = max_track * n_track as f32;
+                let track_alloc = rem.clamp(-max_total, max_total);
+                track_delta = track_alloc / n_track as f32;
+                rem -= track_alloc;
+            }
+            if n_sp > 0 && rem > 0.01 {
+                sp_alloc += rem;
+            }
+            let ws_delta = if n_sp > 0 {
+                let avg_sp = sp_nat_total / n_sp as f32;
+                (sp_alloc / n_sp as f32).max(-avg_sp * 0.6)
+            } else {
+                0.0
+            };
+            (ws_delta, track_delta)
+        };
+
+        let mut job = build_smart_justified_line_job(
+            book,
+            para,
+            start,
+            end,
+            vis_end,
+            word_space_delta,
+            letter_space_delta,
+            ppi,
+            style_for,
+        );
+        job.wrap = TextWrapping {
+            max_width: f32::INFINITY,
+            ..Default::default()
+        };
+        job.justify = false;
+        job.keep_trailing_whitespace = true;
+        let galley = fonts.layout_job(job);
+        let placed = galley.rows.first()?;
+        let row_glyphs = &placed.row.glyphs;
+
+        let fallback_end = row_glyphs
+            .last()
+            .map_or(0.0, |g| g.pos.x + g.advance_width);
+        let mut xs = Vec::with_capacity(end - start + 1);
+        let mut prev_x = 0.0f32;
+        for k in 0..(end - start) {
+            let x = row_glyphs.get(k).map_or(fallback_end, |g| g.pos.x).max(prev_x);
+            prev_x = x;
+            xs.push(x);
+        }
+        let end_x = if end > start {
+            row_glyphs
+                .get(end - start - 1)
+                .map_or(fallback_end, |g| g.pos.x + g.advance_width)
+                .max(prev_x)
+        } else {
+            0.0
+        };
+        xs.push(end_x);
+
+        let nat_h = word_natural_line_h(para, start, end, pt, placed.row.size.y);
+        out.push(Line {
+            para: pi,
+            start,
+            end,
+            page: 0,
+            x: base_x + row_x,
+            y: 0.0,
+            height: line_h(nat_h),
+            galley: single_row(&galley, 0, para, start, end),
+            xs,
+            first_in_para: is_first,
+            last_in_para: is_last,
+            marker: if is_first { marker.clone() } else { None },
+            marker_x: base_x + marker_x,
+            leaders: Vec::new(),
+        });
+    }
+    Some(out)
+}
+
 fn shape_range(
     fonts: &mut egui::epaint::text::FontsView<'_>,
     doc: &Document,
@@ -881,6 +1277,36 @@ fn shape_para_lines(
 
     let n = para.len();
     let first_w = (base_avail - right - first_x).max(8.0);
+
+    // Optional LibreOffice-style Paragraph Composer (Knuth-Plass optimal breaking +
+    // word-space shrinking/expansion limits + subtle letter-spacing balance).
+    if fmt.align == Align::Justify
+        && (fmt.smart_justify || doc.smart_justify)
+        && wrap_text
+        && n > 0
+        && !para.text.contains(&'\t')
+        && !para.text.contains(&'\n')
+    {
+        if let Some(lines) = compose_smart_justified_lines(
+            fonts,
+            book,
+            para,
+            pi,
+            base_x,
+            first_x,
+            left,
+            first_w,
+            rest_w,
+            &marker,
+            marker_x,
+            ppi,
+            &line_h,
+            &style_for,
+        ) {
+            return lines;
+        }
+    }
+
     // Shape the first line at its own indent, then the rest of the paragraph at the left indent.
     // Each part: (shaped, first char, row x, width, only its first row is used)
     let mut parts: Vec<(Shaped, usize, f32, f32, bool)> = Vec::new();
@@ -1432,4 +1858,67 @@ pub fn measure_row_autofit_height_pt(
         }
     });
     Some((max_h_px / pt).clamp(12.0, 720.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_justify_paragraph_composer_balances_lines_and_eliminates_rivers() {
+        let ctx = egui::Context::default();
+        let mut book = crate::fonts::FontBook::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {
+            book = crate::fonts::install(&ctx);
+        });
+        out.textures_delta.clear();
+
+        let text = "Typography matters deeply when long multidisciplinary words like internationalization and electromagnetic appear beside shorter words in narrow justified columns, because traditional greedy line breaking leaves huge awkward rivers of white space across lines.";
+
+        let mut doc_greedy = Document::default();
+        doc_greedy.page.width = 5.0; // narrow 3.0 in content column to stress justification
+        doc_greedy.paras[0].fmt.align = Align::Justify;
+        doc_greedy.paras[0].text = text.chars().collect();
+        doc_greedy.paras[0].styles = vec![CharStyle::default(); doc_greedy.paras[0].text.len()];
+
+        let mut doc_smart = doc_greedy.clone();
+        doc_smart.smart_justify = true;
+
+        let lay_greedy = build(&ctx, &doc_greedy, &book, 1.0, false);
+        let lay_smart = build(&ctx, &doc_smart, &book, 1.0, false);
+
+        assert!(lay_smart.lines.len() >= 3, "expected multi-line justified paragraph");
+        // Verify contiguous char ranges covering the entire paragraph
+        let mut cursor = 0usize;
+        for (idx, line) in lay_smart.lines.iter().enumerate() {
+            assert_eq!(line.start, cursor);
+            cursor = line.end;
+            // Verify monotonic caret x positions
+            for (wi, w) in line.xs.windows(2).enumerate() {
+                assert!(
+                    w[1] >= w[0] - 0.01,
+                    "xs must be monotonic on line {idx} at {wi}: {} -> {} (text={:?})",
+                    w[0],
+                    w[1],
+                    doc_smart.paras[0].text[line.start..line.end].iter().collect::<String>()
+                );
+            }
+            // Non-final justified lines should align tightly to the right margin
+            if idx + 1 < lay_smart.lines.len() {
+                let vis_len = doc_smart.paras[0].text[line.start..line.end]
+                    .iter()
+                    .rposition(|&c| c != ' ')
+                    .map_or(0, |p| p + 1);
+                let vis_end_x = line.xs[vis_len];
+                let avail = lay_smart.content_size.x;
+                assert!(
+                    (vis_end_x - avail).abs() < 4.0,
+                    "smart-justified line {idx} right edge ({vis_end_x:.1}) should align to column width ({avail:.1})"
+                );
+            }
+        }
+        assert_eq!(cursor, doc_smart.paras[0].len());
+        // Smart justification with shrinking should produce equal or fewer lines than greedy
+        assert!(lay_smart.lines.len() <= lay_greedy.lines.len());
+    }
 }

@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **Syllabary**! Whether you are re
 
 ### Prerequisites
 - **Rust toolchain** (1.85+ recommended via [rustup.rs](https://rustup.rs) or your Linux distro package manager)
-- **Sibling crate:** `ModernRust` checked out adjacent to `Syllabary` (`../ModernRust`)
+- **Sibling repository:** `ModernUI` checked out adjacent to `Syllabary` (`../ModernUI`, providing `packages/modernrust`)
 - **Linux (Fedora) system libraries:**
   ```bash
   sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel \

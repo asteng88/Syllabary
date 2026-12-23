@@ -93,7 +93,7 @@ jobs:
             libssl-dev \
             libasound2-dev
 
-      - name: Point modernrust to remote GitHub repository for CI
+      - name: Point ModernUI (modernrust) to asteng88/ModernUI.git for CI
         shell: bash
         run: |
           python3 - <<'PY'
@@ -154,7 +154,7 @@ jobs:
         with:
           workspaces: app -> target
 
-      - name: Point modernrust to remote GitHub repository for CI
+      - name: Point ModernUI (modernrust) to asteng88/ModernUI.git for CI
         shell: bash
         run: |
           python3 - <<'PY'

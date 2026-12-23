@@ -1,7 +1,7 @@
 //! Settings & Dependency Manager window backed by ModernRust semantic components.
 //!
 //! Provides live version/path inspection for Syllabary's libraries and CLI toolchain
-//! (`modernrust`, `cargo`, `rustup`, `agy`), one-click "Update All Dependencies & Libraries"
+//! (`modernui`, `cargo`, `rustup`, `agy`), one-click "Update All Dependencies & Libraries"
 //! and per-component updates with real-time streamed output, Windows file-lock detection,
 //! and an offline fallback PowerShell script (`scripts/update_deps.ps1`).
 
@@ -308,7 +308,7 @@ fn parse_cargo_toml_version(path: &Path) -> Option<String> {
 pub fn inspect_all_deps() -> Vec<DepEntry> {
     let app_dir = find_app_dir();
 
-    // 1. ModernRust UI library
+    // 1. ModernUI (packages/modernrust) library
     let mr_local = app_dir
         .as_ref()
         .map(|d| d.join("../../ModernUI/packages/modernrust/Cargo.toml"));
@@ -322,7 +322,7 @@ pub fn inspect_all_deps() -> Vec<DepEntry> {
             "Unified ModernUI Rust/egui theme & Fluent icon library".to_string(),
         ),
         None => (
-            "git (asteng88/ModernRust)".to_string(),
+            "git (asteng88/ModernUI)".to_string(),
             app_dir
                 .as_ref()
                 .map_or_else(|| "Cargo.toml".into(), |d| d.join("Cargo.toml").display().to_string()),
@@ -359,8 +359,8 @@ pub fn inspect_all_deps() -> Vec<DepEntry> {
 
     vec![
         DepEntry {
-            id: "modernrust".into(),
-            name: "ModernRust UI".into(),
+            id: "modernui".into(),
+            name: "ModernUI (Rust)".into(),
             version: mr_ver,
             path: mr_path,
             detail: mr_detail,
@@ -451,7 +451,7 @@ fn stream_command(
 }
 
 fn run_update_worker(targets: Vec<String>, tx: &Sender<DepEvent>, ctx: &egui::Context) {
-    let all_ids = ["modernrust", "cargo", "rustup", "agy"];
+    let all_ids = ["modernui", "cargo", "rustup", "agy"];
     let resolved: Vec<&str> = if targets.iter().any(|t| t == "all") {
         all_ids.to_vec()
     } else {
@@ -470,28 +470,45 @@ fn run_update_worker(targets: Vec<String>, tx: &Sender<DepEvent>, ctx: &egui::Co
         ctx.request_repaint();
 
         let (status, note) = match id {
-            "modernrust" => match app_dir.as_deref() {
-                Some(dir) => match stream_command("cargo", &["update", "-p", "modernrust"], Some(dir), tx, ctx) {
-                    Ok((true, out)) => {
-                        if out.contains("Updating") {
-                            (DepStatus::Updated, "modernrust lockfile updated".into())
-                        } else {
-                            (DepStatus::UpToDate, "Already up to date".into())
+            "modernui" => match app_dir.as_deref() {
+                Some(dir) => {
+                    let modern_ui_root = dir.join("../../ModernUI");
+                    let mut pulled = false;
+                    if modern_ui_root.join(".git").exists() {
+                        let _ = tx.send(DepEvent::LogLine(format!(
+                            "Pulling latest ModernUI from {}…",
+                            modern_ui_root.display()
+                        )));
+                        if let Ok((true, out)) =
+                            stream_command("git", &["pull", "--ff-only"], Some(&modern_ui_root), tx, ctx)
+                        {
+                            if !out.contains("Already up to date") {
+                                pulled = true;
+                            }
                         }
                     }
-                    Ok((false, out)) if is_windows_file_lock_error(&out) => {
-                        any_warning = true;
-                        (DepStatus::Warning, "File locked — close app & run scripts/update_deps.ps1".into())
+                    match stream_command("cargo", &["update", "-p", "modernrust"], Some(dir), tx, ctx) {
+                        Ok((true, out)) => {
+                            if pulled || out.contains("Updating") {
+                                (DepStatus::Updated, "ModernUI updated".into())
+                            } else {
+                                (DepStatus::UpToDate, "Already up to date".into())
+                            }
+                        }
+                        Ok((false, out)) if is_windows_file_lock_error(&out) => {
+                            any_warning = true;
+                            (DepStatus::Warning, "File locked — close app & run scripts/update_deps.ps1".into())
+                        }
+                        Ok((false, _)) => {
+                            any_warning = true;
+                            (DepStatus::Error, "ModernUI cargo update failed (see log)".into())
+                        }
+                        Err(e) => {
+                            any_warning = true;
+                            (DepStatus::Error, e)
+                        }
                     }
-                    Ok((false, _)) => {
-                        any_warning = true;
-                        (DepStatus::Error, "cargo update -p modernrust failed (see log)".into())
-                    }
-                    Err(e) => {
-                        any_warning = true;
-                        (DepStatus::Error, e)
-                    }
-                },
+                }
                 None => {
                     any_warning = true;
                     (DepStatus::Warning, "Run scripts/update_deps.ps1 from repo root".into())
@@ -638,17 +655,17 @@ pub fn show_settings_window(app: &mut crate::app::App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
 
-                    // ── 1. Unified ModernUI Theme Selector (11 Presets) ─────────
-                    section_card(ui, &palette, Some("Appearance & Unified ModernUI Themes"), |ui| {
+                    // ── 1. Unified ModernUI Theme Selector ──────────────────────
+                    section_card(ui, &palette, Some("Appearance & ModernUI Themes"), |ui| {
                         ui.label(
-                            RichText::new("Select any of the 11 unified ModernUI themes. Changes apply live and persist automatically.")
+                            RichText::new("Select a ModernUI theme. Changes apply live and persist automatically.")
                                 .size(12.0)
                                 .color(palette.fg_muted),
                         );
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                            for &preset in ThemePreset::ALL {
+                            for &preset in crate::theme::AVAILABLE_THEMES {
                                 let is_cur = app.theme.preset == preset;
                                 let p = preset.palette();
                                 let btn_w = (preset.label().len() as f32 * 7.0 + 34.0).max(96.0);
@@ -687,10 +704,27 @@ pub fn show_settings_window(app: &mut crate::app::App, ctx: &egui::Context) {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(18.0, 6.0);
+                            fluent_switch(ui, &palette, "Duotone icons", &mut cfg.duotone_icons)
+                                .on_hover_text("Switch between two-color Fluent Duotone icons and single-color Monochrome icons");
                             fluent_switch(ui, &palette, "Show splash screen at startup", &mut cfg.show_splash);
                             fluent_switch(ui, &palette, "Show margin guides", &mut cfg.margin_guides);
                             fluent_switch(ui, &palette, "Live word count", &mut cfg.live_word_count);
                             fluent_switch(ui, &palette, "Spell check", &mut cfg.spellcheck);
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Justification mode:").size(12.5).color(palette.fg))
+                                .on_hover_text("Full = classic line-by-line justification. Smart = Knuth-Plass Paragraph Composer with word-space shrinking & subtle letter-spacing balance.");
+                            let mut just_sel = if cfg.smart_justify { 1 } else { 0 };
+                            if modernrust::segmented_pill(
+                                ui,
+                                &palette,
+                                "dep_win_justify_mode",
+                                &["Full", "Smart"],
+                                &mut just_sel,
+                            ) {
+                                cfg.smart_justify = just_sel == 1;
+                            }
                         });
                     });
 
@@ -812,6 +846,12 @@ pub fn show_settings_window(app: &mut crate::app::App, ctx: &egui::Context) {
         app.act(crate::app::Action::SetTheme(preset));
     }
 
+    if cfg.duotone_icons != app.cfg.duotone_icons {
+        app.apply_duotone_icons(cfg.duotone_icons);
+    }
+    if cfg.smart_justify != app.cfg.smart_justify {
+        app.apply_smart_justify(cfg.smart_justify);
+    }
     let cfg_changed = cfg.show_splash != app.cfg.show_splash
         || cfg.margin_guides != app.cfg.margin_guides
         || cfg.live_word_count != app.cfg.live_word_count
@@ -923,7 +963,7 @@ mod tests {
     fn inspect_all_deps_returns_expected_targets() {
         let deps = inspect_all_deps();
         assert_eq!(deps.len(), 4);
-        assert_eq!(deps[0].id, "modernrust");
+        assert_eq!(deps[0].id, "modernui");
         assert_eq!(deps[1].id, "cargo");
         assert_eq!(deps[2].id, "rustup");
         assert_eq!(deps[3].id, "agy");

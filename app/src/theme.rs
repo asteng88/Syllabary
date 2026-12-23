@@ -1,6 +1,27 @@
 use eframe::egui::{self, Color32};
 use modernrust::{Role, ThemePalette, ThemePreset};
 
+/// Theme presets exposed in Syllabary (excluding RCCP brand-specific themes).
+pub const AVAILABLE_THEMES: &[ThemePreset] = &[
+    ThemePreset::FluentLight,
+    ThemePreset::FluentDark,
+    ThemePreset::Cosmo,
+    ThemePreset::Darkly,
+    ThemePreset::Cyborg,
+    ThemePreset::Minty,
+    ThemePreset::Dracula,
+    ThemePreset::ObsidianPaper,
+];
+
+/// Falls back to `FluentLight` if a saved preset is not in [`AVAILABLE_THEMES`].
+pub fn sanitize_preset(preset: ThemePreset) -> ThemePreset {
+    if AVAILABLE_THEMES.contains(&preset) {
+        preset
+    } else {
+        ThemePreset::FluentLight
+    }
+}
+
 #[derive(Clone)]
 pub struct Theme {
     pub preset: ThemePreset,

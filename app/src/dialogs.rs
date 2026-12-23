@@ -204,6 +204,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.label("Page break before");
                     ui.checkbox(&mut f.page_break_before, "");
                     ui.end_row();
+                    ui.label("Paragraph Composer");
+                    ui.checkbox(&mut f.smart_justify, "Smart justification (eliminate rivers)")
+                        .on_hover_text("Uses multi-line optimal line breaking (Knuth-Plass), word-space shrinking, and subtle letter-spacing balance for justified paragraphs.");
+                    ui.end_row();
+                    if f.align == Align::Justify || f.smart_justify {
+                        ui.label("Word spacing (Min / Max)");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut f.word_space_min).range(50..=100).suffix("%"));
+                            ui.label("–");
+                            ui.add(egui::DragValue::new(&mut f.word_space_max).range(100..=250).suffix("%"));
+                        });
+                        ui.end_row();
+                        ui.label("Max letter spacing");
+                        ui.add(egui::DragValue::new(&mut f.letter_space_max).range(0..=10).suffix("%"));
+                        ui.end_row();
+                    }
                 });
             });
             if f != orig {

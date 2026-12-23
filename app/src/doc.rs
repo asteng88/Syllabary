@@ -1229,6 +1229,37 @@ pub struct ParaFmt {
     /// Prevent single-line widows and orphans at page breaks (`w:widowControl` / `avoidWidowAndOrphan`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub widow_control: bool,
+    /// Enable multi-line Knuth-Plass Paragraph Composer + smart word/letter-spacing justification.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub smart_justify: bool,
+    /// Minimum word spacing percentage for smart justification (50..=100, default 80%).
+    #[serde(default = "default_word_space_min", skip_serializing_if = "is_default_word_space_min")]
+    pub word_space_min: u16,
+    /// Maximum preferred word spacing percentage for smart justification (100..=250, default 133%).
+    #[serde(default = "default_word_space_max", skip_serializing_if = "is_default_word_space_max")]
+    pub word_space_max: u16,
+    /// Maximum subtle letter-spacing (tracking) adjustment percentage (0..=10, default 3%).
+    #[serde(default = "default_letter_space_max", skip_serializing_if = "is_default_letter_space_max")]
+    pub letter_space_max: i8,
+}
+
+fn default_word_space_min() -> u16 {
+    80
+}
+fn is_default_word_space_min(v: &u16) -> bool {
+    *v == 80
+}
+fn default_word_space_max() -> u16 {
+    133
+}
+fn is_default_word_space_max(v: &u16) -> bool {
+    *v == 133
+}
+fn default_letter_space_max() -> i8 {
+    3
+}
+fn is_default_letter_space_max(v: &i8) -> bool {
+    *v == 3
 }
 
 /// Explicit mutually-exclusive block kind derived from `ParaFmt`, allowing exhaustive
@@ -1292,6 +1323,10 @@ impl Default for ParaFmt {
             keep_next: false,
             keep_lines: false,
             widow_control: false,
+            smart_justify: false,
+            word_space_min: 80,
+            word_space_max: 133,
+            letter_space_max: 3,
         }
     }
 }
@@ -1729,6 +1764,8 @@ pub struct Document {
     pub list_defs: Vec<ListDef>,
     /// Distance between default tab stops, in inches.
     pub default_tab_in: f32,
+    /// Document-wide smart justification (Paragraph Composer) toggle.
+    pub smart_justify: bool,
 }
 
 impl Default for Document {
@@ -1765,6 +1802,7 @@ impl Default for Document {
             tables: Vec::new(),
             list_defs: Vec::new(),
             default_tab_in: 0.5,
+            smart_justify: false,
         }
     }
 }
@@ -3639,6 +3677,7 @@ pub fn from_json(s: &str) -> Result<Document, String> {
         } else {
             0.5
         },
+        smart_justify: false,
     })
 }
 

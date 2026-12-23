@@ -186,6 +186,8 @@ pub struct Config {
     pub assoc_extensions: Vec<String>,
     pub show_splash: bool,
     pub theme_id: String,
+    pub smart_justify: bool,
+    pub duotone_icons: bool,
 }
 
 impl Default for Config {
@@ -209,6 +211,8 @@ impl Default for Config {
             assoc_extensions: crate::file_assoc::default_selected_extensions(),
             show_splash: false,
             theme_id: modernrust::ThemePreset::FluentLight.id().to_string(),
+            smart_justify: true,
+            duotone_icons: true,
         }
     }
 }
@@ -358,13 +362,19 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, open: Vec<PathBuf>) -> Self {
         let book = fonts::install(&cc.egui_ctx);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let mut cfg = if screenshot.is_some() { Config::default() } else { load_config() };
-        let mut preset = modernrust::ThemePreset::from_name(&cfg.theme_id).unwrap_or(if cfg.dark {
-            modernrust::ThemePreset::FluentDark
-        } else {
-            modernrust::ThemePreset::FluentLight
+        cc.egui_ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.tessellation_options.round_text_to_pixels = true;
+            o.tessellation_options.feathering = true;
         });
+        let mut cfg = if screenshot.is_some() { Config::default() } else { load_config() };
+        let mut preset = crate::theme::sanitize_preset(
+            modernrust::ThemePreset::from_name(&cfg.theme_id).unwrap_or(if cfg.dark {
+                modernrust::ThemePreset::FluentDark
+            } else {
+                modernrust::ThemePreset::FluentLight
+            }),
+        );
         if cfg.dark && !preset.palette().dark && cfg.theme_id == modernrust::ThemePreset::FluentLight.id() {
             preset = modernrust::ThemePreset::FluentDark;
         }
@@ -375,6 +385,7 @@ impl App {
         cfg.dark = preset.palette().dark;
         let theme = Theme::from_preset(preset);
         theme.apply(&cc.egui_ctx);
+        modernrust::icons::use_duotone_icons(cfg.duotone_icons);
         let show_splash = (cfg.show_splash
             && screenshot.is_none()
             && std::env::var("SYLLABARY_NO_SPLASH").is_err())
@@ -563,7 +574,8 @@ impl App {
         // "Untitled" + counter in base 10, as FUN_0044e7a6 builds it → "Untitled1"
         self.untitled += 1;
         let name = format!("Untitled{}", self.untitled);
-        let t = Tab::new(self.next_id, name, Document::default());
+        let mut t = Tab::new(self.next_id, name, Document::default());
+        t.doc.smart_justify = self.cfg.smart_justify;
         self.next_id += 1;
         self.tabs.push(t);
         self.active = self.tabs.len() - 1;
@@ -843,6 +855,7 @@ impl App {
                             .map_or_else(|| "Document".into(), |n| n.to_string_lossy().to_string()),
                         loaded.doc,
                     );
+                    t.doc.smart_justify = self.cfg.smart_justify;
                     if let Some((bytes, dims, blocks)) = loaded.pdf_view {
                         t.attach_prepared_pdf_view(bytes, dims, blocks);
                     }
@@ -1167,6 +1180,24 @@ impl App {
     /// Returns the active ModernRust unified theme palette.
     pub fn mr_palette(&self) -> modernrust::ThemePalette {
         self.theme.palette
+    }
+
+    /// Enables or disables document-wide Smart Justification (Paragraph Composer) across all open tabs.
+    pub fn apply_smart_justify(&mut self, enabled: bool) {
+        self.cfg.smart_justify = enabled;
+        for t in &mut self.tabs {
+            t.doc.smart_justify = enabled;
+        }
+        self.fonts_rev = self.fonts_rev.wrapping_add(1);
+        self.save_config();
+    }
+
+    /// Toggles ModernUI icons between Fluent Duotone (`true`) and Monochrome (`false`).
+    pub fn apply_duotone_icons(&mut self, enabled: bool) {
+        self.cfg.duotone_icons = enabled;
+        modernrust::icons::use_duotone_icons(enabled);
+        self.egui_ctx.request_repaint();
+        self.save_config();
     }
 
     pub fn toast(&mut self, msg: String) {

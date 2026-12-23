@@ -37,9 +37,97 @@ pub fn fit_menu(ui: &mut egui::Ui, entries: &[(&str, &str)]) -> f32 {
     w
 }
 
-/// Studio menu item with rounded icon badge, crisp label, and right-aligned shortcut pill.
+/// ModernUI-powered top-level menu button with Fluent Duotone/Mono icon, smooth hover
+/// animation, active bottom accent pill, and animated Fluent dropdown surface.
+fn mr_top_menu(
+    ui: &mut egui::Ui,
+    mr: &modernrust::ThemePalette,
+    icon: modernrust::Icon,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let btn_id = ui.scope_id().with(("mr_top_menu", label));
+    let label_galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), mr.fg);
+    let text_w = label_galley.size().x;
+    let total_w = (14.0 + 6.0 + text_w + 16.0).ceil();
+    let (r, resp) = ui.allocate_exact_size(vec2(total_w, 26.0), Sense::click());
+    let popup_id = egui::Popup::default_response_id(&resp);
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let hov_t = modernrust::anim::animate_hover(ui.ctx(), btn_id, resp.hovered() || is_open);
+
+    if hov_t > 0.01 {
+        let fill = if is_open {
+            mr.role_subtle_bg(modernrust::Role::Primary)
+        } else {
+            modernrust::theme::blend(Color32::TRANSPARENT, mr.surface_hover, hov_t)
+        };
+        ui.painter().rect_filled(r, egui::CornerRadius::same(mr.radius_sm), fill);
+        if is_open {
+            ui.painter().rect_stroke(
+                r,
+                egui::CornerRadius::same(mr.radius_sm),
+                Stroke::new(1.0, mr.primary.gamma_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
+            // Fluent bottom accent indicator pill
+            let ind_w = (r.width() * 0.45).clamp(16.0, 32.0);
+            let ind = egui::Rect::from_center_size(pos2(r.center().x, r.max.y - 1.5), vec2(ind_w, 2.5));
+            ui.painter().rect_filled(ind, 1.25, mr.primary);
+        }
+    }
+
+    let ic_fg = if is_open {
+        mr.primary
+    } else {
+        modernrust::theme::blend(mr.fg_muted, mr.fg, hov_t)
+    };
+    let ic_r = egui::Rect::from_center_size(pos2(r.min.x + 15.0, r.center().y), vec2(14.0, 14.0));
+    modernrust::icons::draw(ui.painter(), ic_r, icon, ic_fg, mr.primary);
+
+    let txt_col = if is_open { mr.primary } else { mr.fg };
+    ui.painter().text(
+        pos2(r.min.x + 26.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        txt_col,
+    );
+
+    egui::Popup::menu(&resp)
+        .frame(Frame::NONE)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let open_t = modernrust::anim::animate_open(ui.ctx(), popup_id.with("mr_slide"), true);
+            let slide_y = (1.0 - open_t) * -5.0;
+            if slide_y > 0.05 {
+                ui.add_space(slide_y);
+            }
+            Frame::new()
+                .fill(mr.surface)
+                .stroke(Stroke::new(1.0, mr.border))
+                .corner_radius(egui::CornerRadius::same(mr.radius_md))
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    // Keep nested sub-menu triggers borderless inside Fluent dropdowns
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = mr.surface_hover;
+                    ui.visuals_mut().widgets.hovered.bg_fill = mr.surface_hover;
+                    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                    ui.visuals_mut().widgets.open.weak_bg_fill = mr.role_subtle_bg(modernrust::Role::Primary);
+                    ui.visuals_mut().widgets.open.bg_fill = mr.role_subtle_bg(modernrust::Role::Primary);
+                    ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
+                    add_contents(ui);
+                });
+        });
+}
+
+/// Studio menu item with ModernUI animated hover highlight, Fluent left accent bar,
+/// rounded icon badge, crisp label, and right-aligned shortcut pill.
 fn mitem_en(ui: &mut egui::Ui, th: &Theme, enabled: bool, icon: Option<Icon>, label: &str, sc: &str) -> bool {
-    let item_w = (entry_width(ui, label, sc) + 10.0).ceil();
+    let item_w = (entry_width(ui, label, sc) + 14.0).ceil();
     let max_w = ui.max_rect().width();
     let w = if max_w.is_finite() && max_w < 500.0 {
         max_w.max(item_w)
@@ -51,8 +139,13 @@ fn mitem_en(ui: &mut egui::Ui, th: &Theme, enabled: bool, icon: Option<Icon>, la
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, label_owned.clone()));
     let p = ui.painter();
     let hovered = resp.hovered() && enabled;
-    if hovered {
-        p.rect_filled(rect, 7.0, th.hover);
+    let hov_t = modernrust::anim::animate_hover(ui.ctx(), ui.scope_id().with(("mitem", label)), hovered);
+    if hov_t > 0.01 {
+        let fill = modernrust::theme::blend(Color32::TRANSPARENT, th.hover, hov_t);
+        p.rect_filled(rect, 6.0, fill);
+        // Signature ModernUI Fluent left vertical accent indicator pill
+        let bar = egui::Rect::from_min_size(pos2(rect.min.x + 2.0, rect.min.y + 6.0), vec2(3.0, rect.height() - 12.0));
+        p.rect_filled(bar, 1.5, th.accent.gamma_multiply(hov_t));
     }
     let fg = if enabled { th.text } else { th.subtle.gamma_multiply(0.50) };
     let ic_col = if !enabled {
@@ -203,12 +296,12 @@ impl App {
                     FontId::proportional(11.8),
                     th.text,
                 );
-                let t_resp = t_resp.on_hover_text("Switch among all 11 unified ModernUI themes");
+                let t_resp = t_resp.on_hover_text("Switch among ModernUI themes");
                 egui::Popup::menu(&t_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(170.0);
-                        for &preset in modernrust::ThemePreset::ALL {
+                        for &preset in crate::theme::AVAILABLE_THEMES {
                             let is_cur = preset == cur_preset;
                             let p = preset.palette();
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(160.0), 26.0), Sense::click());
@@ -421,21 +514,12 @@ impl App {
         let can_redo = self.tab_ref().can_redo();
         let pageless = self.tab_ref().doc.pageless;
         let kp = self.cfg.shortcut_preset;
+        let mr = self.mr_palette();
 
-        // Style top-level menu triggers as borderless studio pills
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = th.hover;
-        ui.visuals_mut().widgets.hovered.bg_fill = th.hover;
-        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.open.weak_bg_fill = th.accent_soft;
-        ui.visuals_mut().widgets.open.bg_fill = th.accent_soft;
-        ui.visuals_mut().widgets.open.bg_stroke = Stroke::new(1.0, th.accent.gamma_multiply(0.35));
+        ui.spacing_mut().item_spacing.x = 3.0;
 
         // ── FILE ──
-        ui.menu_button("File", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Folder, "File", |ui| {
             fit_menu(
                 ui,
                 &[
@@ -608,7 +692,7 @@ impl App {
         });
 
         // ── EDIT ──
-        ui.menu_button("Edit", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Edit, "Edit", |ui| {
             fit_menu(
                 ui,
                 &[
@@ -665,7 +749,7 @@ impl App {
         });
 
         // ── VIEW ──
-        ui.menu_button("View", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Eye, "View", |ui| {
             let theme_lbl = if self.cfg.dark { "Light theme" } else { "Dark theme" };
             fit_menu(
                 ui,
@@ -781,7 +865,7 @@ impl App {
         });
 
         // ── INSERT (Google Docs Insert menu!) ──
-        ui.menu_button("Insert", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Plus, "Insert", |ui| {
             fit_menu(
                 ui,
                 &[
@@ -1053,7 +1137,7 @@ impl App {
         });
 
         // ── FORMAT (Google Docs Format menu!) ──
-        ui.menu_button("Format", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::TextColor, "Format", |ui| {
             let pageless_lbl = if pageless { "Switch to Pages format" } else { "Switch to Pageless format" };
             fit_menu(
                 ui,
@@ -1197,6 +1281,11 @@ impl App {
                 });
             });
 
+            let (just_ic, just_lbl) = if self.cfg.smart_justify {
+                (Icon::AlignJustifySmart, "Smart Justified")
+            } else {
+                (Icon::AlignJustify, "Full Justified")
+            };
             ui.menu_button("Align & indent", |ui| {
                 fit_menu(
                     ui,
@@ -1204,7 +1293,7 @@ impl App {
                         ("Left", kp.align_left()),
                         ("Center", kp.align_center()),
                         ("Right", kp.align_right()),
-                        ("Justified", kp.align_justify()),
+                        (just_lbl, kp.align_justify()),
                         ("Increase indent", kp.indent()),
                         ("Decrease indent", kp.outdent()),
                     ],
@@ -1218,7 +1307,7 @@ impl App {
                 if mitem(ui, th, Icon::AlignRight, "Right", kp.align_right()) {
                     self.act(Action::Align(Align::Right));
                 }
-                if mitem(ui, th, Icon::AlignJustify, "Justified", kp.align_justify()) {
+                if mitem(ui, th, just_ic, just_lbl, kp.align_justify()) {
                     self.act(Action::Align(Align::Justify));
                 }
                 ui.separator();
@@ -1370,7 +1459,7 @@ impl App {
         });
 
         // ── TOOLS (Google Docs Tools menu!) ──
-        ui.menu_button("Tools", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Wrench, "Tools", |ui| {
             fit_menu(
                 ui,
                 &[
@@ -1425,7 +1514,7 @@ impl App {
         });
 
         // ── WINDOW ──
-        ui.menu_button("Window", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::Layers, "Window", |ui| {
             let titles: Vec<String> = self
                 .tabs
                 .iter()
@@ -1468,7 +1557,7 @@ impl App {
         });
 
         // ── HELP ──
-        ui.menu_button("Help", |ui| {
+        mr_top_menu(ui, &mr, modernrust::Icon::HelpCircle, "Help", |ui| {
             fit_menu(
                 ui,
                 &[
@@ -1774,7 +1863,18 @@ impl App {
         b!(Icon::AlignLeft, &format!("Left align ({})", kp.align_left()), fmt.align == Align::Left, true, Action::Align(Align::Left));
         b!(Icon::AlignCenter, &format!("Center align ({})", kp.align_center()), fmt.align == Align::Center, true, Action::Align(Align::Center));
         b!(Icon::AlignRight, &format!("Right align ({})", kp.align_right()), fmt.align == Align::Right, true, Action::Align(Align::Right));
-        b!(Icon::AlignJustify, &format!("Justify ({})", kp.align_justify()), fmt.align == Align::Justify, true, Action::Align(Align::Justify));
+        let (just_ic, just_tip) = if self.cfg.smart_justify {
+            (
+                Icon::AlignJustifySmart,
+                format!("Smart justify ({}) — Paragraph Composer", kp.align_justify()),
+            )
+        } else {
+            (
+                Icon::AlignJustify,
+                format!("Full justify ({})", kp.align_justify()),
+            )
+        };
+        b!(just_ic, &just_tip, fmt.align == Align::Justify, true, Action::Align(Align::Justify));
         let r = icon_button(ui, th, Icon::LineSpacing, "Line & paragraph spacing", false, true);
         egui::Popup::menu(&r).show(|ui| {
             let sb_lbl = if fmt.space_before > 0.0 { "Remove space before paragraph" } else { "Add space before paragraph" };
@@ -2863,7 +2963,7 @@ impl App {
             egui::ComboBox::from_id_salt("settings-pane-theme-combo")
                 .selected_text(self.theme.preset.label())
                 .show_ui(ui, |ui| {
-                    for &preset in modernrust::ThemePreset::ALL {
+                    for &preset in crate::theme::AVAILABLE_THEMES {
                         if ui.selectable_label(self.theme.preset == preset, preset.label()).clicked() {
                             picked_theme = Some(preset);
                         }
@@ -2873,8 +2973,18 @@ impl App {
                 self.act(Action::SetTheme(p));
                 cfg.dark = p.palette().dark;
             }
+            modernrust::fluent_switch(ui, &mr, "Duotone icons", &mut cfg.duotone_icons)
+                .on_hover_text("Switch between two-color Fluent Duotone icons and single-color Monochrome icons");
             modernrust::fluent_switch(ui, &mr, "Show margin guides on the page", &mut cfg.margin_guides);
             modernrust::fluent_switch(ui, &mr, "Show splash screen at startup", &mut cfg.show_splash);
+            ui.horizontal(|ui| {
+                ui.label("Justification:")
+                    .on_hover_text("Full = classic line-by-line justification. Smart = Knuth-Plass Paragraph Composer with word-space shrinking & subtle letter-spacing balance.");
+                let mut just_sel = if cfg.smart_justify { 1 } else { 0 };
+                if modernrust::segmented_pill(ui, &mr, "settings_pane_justify_mode", &["Full", "Smart"], &mut just_sel) {
+                    cfg.smart_justify = just_sel == 1;
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Cursor:");
                 ui.selectable_value(&mut cfg.block_cursor, false, "Line cursor");
@@ -2916,6 +3026,12 @@ impl App {
         if cfg.dark != self.cfg.dark {
             self.act(Action::ToggleDark);
             cfg.dark = self.cfg.dark;
+        }
+        if cfg.duotone_icons != self.cfg.duotone_icons {
+            self.apply_duotone_icons(cfg.duotone_icons);
+        }
+        if cfg.smart_justify != self.cfg.smart_justify {
+            self.apply_smart_justify(cfg.smart_justify);
         }
         let changed = cfg.margin_guides != self.cfg.margin_guides
             || cfg.block_cursor != self.cfg.block_cursor

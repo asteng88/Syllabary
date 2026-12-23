@@ -33,6 +33,7 @@ pub enum Icon {
     AlignCenter,
     AlignRight,
     AlignJustify,
+    AlignJustifySmart,
     LineSpacing,
     ParaSpacing,
     Bullets,
@@ -142,7 +143,8 @@ impl Icon {
         (Self::AlignLeft, "Align Left", "Paragraph"),
         (Self::AlignCenter, "Align Center", "Paragraph"),
         (Self::AlignRight, "Align Right", "Paragraph"),
-        (Self::AlignJustify, "Justify", "Paragraph"),
+        (Self::AlignJustify, "Full Justify", "Paragraph"),
+        (Self::AlignJustifySmart, "Smart Justify", "Paragraph"),
         (Self::LineSpacing, "Line Spacing", "Paragraph"),
         (Self::ParaSpacing, "Para Spacing", "Paragraph"),
         (Self::Checklist, "Checklist", "Paragraph"),
@@ -289,6 +291,11 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, fg: Color32, accent: Color32) {
         modernrust::icons::draw(p, r, mic, fg, accent);
         return;
     }
+    let accent = if modernrust::icons::icon_style() == modernrust::icons::IconStyle::Mono {
+        fg
+    } else {
+        accent
+    };
     let s = r.width().min(r.height());
     let u = (s / 15.5).max(1.25);
     let st = Stroke::new(u, fg);
@@ -630,6 +637,15 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, fg: Color32, accent: Color32) {
             line(p, (0.12, 0.40), (0.88, 0.40), ac_bold);
             line(p, (0.12, 0.60), (0.88, 0.60), st);
             line(p, (0.12, 0.80), (0.88, 0.80), ac_bold);
+        }
+        Icon::AlignJustifySmart => {
+            // Full-justification lines with a crisp ModernUI brain badge in the bottom-right corner
+            line(p, (0.10, 0.18), (0.90, 0.18), st);
+            line(p, (0.10, 0.38), (0.90, 0.38), st);
+            line(p, (0.10, 0.58), (0.46, 0.58), st);
+            line(p, (0.10, 0.78), (0.46, 0.78), st);
+            let brain_r = Rect::from_min_max(pt(0.47, 0.44), pt(1.00, 0.97));
+            modernrust::icons::draw(p, brain_r, modernrust::Icon::Brain, accent, accent);
         }
         Icon::LineSpacing => {
             for y in [0.22, 0.50, 0.78] {

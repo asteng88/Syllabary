@@ -2,21 +2,21 @@
 .SYNOPSIS
     Offline fallback Dependency & Toolchain Updater for Syllabary.
 .DESCRIPTION
-    Updates ModernRust, Cargo crates, Rust toolchain (rustup), and optional CLIs (agy).
+    Updates ModernUI (packages/modernrust), Cargo crates, Rust toolchain (rustup), and optional CLIs (agy).
     Run this script from PowerShell if an in-app update hits Windows file locks.
 .PARAMETER Target
-    Target component to update: all, modernrust, cargo, rustup, agy. Default: all.
+    Target component to update: all, modernui, cargo, rustup, agy. Default: all.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("all", "modernrust", "cargo", "rustup", "agy")]
+    [ValidateSet("all", "modernui", "cargo", "rustup", "agy")]
     [string]$Target = "all"
 )
 
 $ErrorActionPreference = "Continue"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $AppDir = Join-Path $RepoRoot "app"
-$LocalModernRust = Join-Path (Split-Path -Parent $RepoRoot) "ModernUI\packages\modernrust"
+$LocalModernUI = Join-Path (Split-Path -Parent $RepoRoot) "ModernUI"
 
 function Write-Section([string]$Title) {
     Write-Host ""
@@ -40,18 +40,15 @@ function Invoke-Step([string]$Name, [scriptblock]$Action) {
 Write-Host "Syllabary Dependency Updater (Target: $Target)" -ForegroundColor White
 Write-Host "App directory: $AppDir" -ForegroundColor DarkGray
 
-if ($Target -in @("all", "modernrust")) {
-    Invoke-Step "ModernRust UI Library" {
-        if (Test-Path $LocalModernRust) {
-            Write-Host "Using local monorepo package at $LocalModernRust"
-            $modernUiRoot = Split-Path -Parent (Split-Path -Parent $LocalModernRust)
-            if (Test-Path (Join-Path $modernUiRoot ".git")) {
-                Push-Location $modernUiRoot
-                try {
-                    git status -sb
-                } finally {
-                    Pop-Location
-                }
+if ($Target -in @("all", "modernui")) {
+    Invoke-Step "ModernUI (packages/modernrust)" {
+        if (Test-Path (Join-Path $LocalModernUI ".git")) {
+            Write-Host "Pulling latest ModernUI at $LocalModernUI"
+            Push-Location $LocalModernUI
+            try {
+                git pull --ff-only
+            } finally {
+                Pop-Location
             }
         }
         Push-Location $AppDir

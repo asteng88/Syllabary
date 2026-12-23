@@ -74,6 +74,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        multisampling: 4,
         ..Default::default()
     };
     eframe::run_native(

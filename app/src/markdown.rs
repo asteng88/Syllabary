@@ -11,8 +11,12 @@ const QUOTE_TEXT: [u8; 3] = [87, 96, 106];
 const HEADING_TEXT: [u8; 3] = [17, 24, 39];
 const LINK_BLUE: [u8; 3] = [9, 105, 218];
 
+fn md_body_font() -> u16 {
+    font_index("Inter")
+}
+
 fn code_font() -> u16 {
-    font_index("Consolas")
+    font_index("JetBrains Mono")
 }
 
 fn is_code_font(f: u16) -> bool {
@@ -336,7 +340,7 @@ fn heading_spec(level: HeadingLevel, first_block: bool) -> (CharStyle, ParaFmt) 
         HeadingLevel::H6 => (10.0, QUOTE_TEXT, if first_block { 0.0 } else { 8.0 }, 2.0, None),
     };
     let chr = CharStyle {
-        font: 1, // Arial / clean sans-serif heading font
+        font: md_body_font(),
         size,
         bold: true,
         italic: false,
@@ -616,6 +620,7 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
             });
             let cell_chars = row.get(c).cloned().unwrap_or_default();
             let base = CharStyle {
+                font: md_body_font(),
                 size: 10.0,
                 bold: r == 0,
                 color: if r == 0 { HEADING_TEXT } else { [0, 0, 0] },
@@ -673,10 +678,12 @@ pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) ->
         ..Default::default()
     };
     let base = CharStyle {
+        font: md_body_font(),
         size: MD_BODY_SIZE,
         ..CharStyle::default()
     };
     let quote_chr = CharStyle {
+        font: md_body_font(),
         size: 10.5,
         italic: false,
         color: QUOTE_TEXT,

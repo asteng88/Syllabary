@@ -1874,7 +1874,7 @@ impl Tab {
                     ui.ctx().load_texture(
                         format!("pdf_exact_{}_{}_{}", self.id, idx, scale_key),
                         img,
-                        egui::TextureOptions::LINEAR,
+                        crisp_image_texture_options(),
                     )
                 });
                 painter.image(
@@ -2936,7 +2936,7 @@ impl Tab {
                         Align::Right => (content.max.x - gw).max(content.min.x),
                     };
                     let hy = r.min.y + layout::hf_y(&self.doc, &lay, false, gh);
-                    painter.galley(pos2(hx, hy), gal, Color32::BLACK);
+                    painter.galley(snap_pos(pos2(hx, hy), ui.ctx().pixels_per_point()), gal, Color32::BLACK);
                 }
                 if let Some(pf) = self.doc.resolved_page_footer(k, lay.pages) {
                     if let Some((x0, x1, y_bot, w_pt, col)) = pf.rule {
@@ -2995,7 +2995,7 @@ impl Tab {
                             .map_or(gh * 0.78, |g| g.pos.y);
                         let fy = (r.max.y - seg.bottom_pt * pt - ascent)
                             .clamp(r.min.y + 1.0 * pt, (r.max.y - gh - 1.0 * pt).max(r.min.y));
-                        painter.galley(pos2(fx, fy), gal, Color32::BLACK);
+                        painter.galley(snap_pos(pos2(fx, fy), ui.ctx().pixels_per_point()), gal, Color32::BLACK);
                     }
                 } else if let Some(foot) = self.doc.resolved_footer_text(k, lay.pages) {
                     let gal = ui.ctx().fonts_mut(|f| {
@@ -3009,7 +3009,7 @@ impl Tab {
                         Align::Right => (content.max.x - gw).max(content.min.x),
                     };
                     let fy = r.min.y + layout::hf_y(&self.doc, &lay, true, gh);
-                    painter.galley(pos2(fx, fy), gal, Color32::BLACK);
+                    painter.galley(snap_pos(pos2(fx, fy), ui.ctx().pixels_per_point()), gal, Color32::BLACK);
                 }
             }
 
@@ -3166,7 +3166,9 @@ impl Tab {
                     let scale = lay.ppi / 72.0;
                     let seamless = self.doc.image(pfmt.image_id).is_some_and(|im| im.seamless);
                     let pad_top = if seamless { 1.0 * scale } else { 3.0 * scale };
-                    let img_r = Rect::from_min_size(pos2(o.x, o.y + pad_top), vec2(img_w, img_h));
+                    let ppp = ui.ctx().pixels_per_point();
+                    let img_pos = snap_pos(pos2(o.x, o.y + pad_top), ppp);
+                    let img_r = Rect::from_min_size(img_pos, vec2(img_w, img_h));
                     let full_r = Rect::from_min_size(pos2(o.x, o.y), vec2(img_w, total_h));
                     let tex_opt = if let Some(doc_img) = self.doc.image(pfmt.image_id) {
                         let b64_len = doc_img.png_b64.len();
@@ -3177,7 +3179,7 @@ impl Tab {
                                 let handle = ui.ctx().load_texture(
                                     format!("doc-img-{}-{b64_len}", pfmt.image_id),
                                     cimg,
-                                    egui::TextureOptions::LINEAR,
+                                    crisp_image_texture_options(),
                                 );
                                 self.image_textures.insert(pfmt.image_id, (b64_len, handle));
                             }
@@ -3338,6 +3340,8 @@ impl Tab {
                     }
                 }
             }
+            let ppp = ui.ctx().pixels_per_point();
+            let o_snapped = snap_pos(o, ppp);
             if let crate::doc::BlockKind::TableCell {
                 table_id,
                 row,
@@ -3352,15 +3356,15 @@ impl Tab {
                     if !cell.wrap_text {
                         let page_origin = canvas.min + lay.page_origin(l.page, canvas.width()).to_vec2() + lay.content_offset;
                         let cell_cr = cell.rect.translate(page_origin.to_vec2()).intersect(clip);
-                        painter.with_clip_rect(cell_cr).galley(o, l.galley.clone(), Color32::BLACK);
+                        painter.with_clip_rect(cell_cr).galley(o_snapped, l.galley.clone(), Color32::BLACK);
                     } else {
-                        painter.galley(o, l.galley.clone(), Color32::BLACK);
+                        painter.galley(o_snapped, l.galley.clone(), Color32::BLACK);
                     }
                 } else {
-                    painter.galley(o, l.galley.clone(), Color32::BLACK);
+                    painter.galley(o_snapped, l.galley.clone(), Color32::BLACK);
                 }
             } else {
-                painter.galley(o, l.galley.clone(), Color32::BLACK);
+                painter.galley(o_snapped, l.galley.clone(), Color32::BLACK);
             }
             for (r, rad, c) in layout::leader_marks(l) {
                 painter.rect_filled(r.translate(o.to_vec2()), rad, layout::color(c));
@@ -3390,7 +3394,7 @@ impl Tab {
                     painter.rect_stroke(br, 3.0, Stroke::new(1.5, Color32::from_gray(115)), StrokeKind::Inside);
                 }
             } else if let Some(m) = &l.marker {
-                painter.galley(pos2(content_x + l.marker_x, o.y), m.clone(), Color32::BLACK);
+                painter.galley(snap_pos(pos2(content_x + l.marker_x, o.y), ppp), m.clone(), Color32::BLACK);
             }
             if opts.show_marks && l.last_in_para {
                 let x = o.x + l.xs.last().copied().unwrap_or(0.0) + 2.0;
@@ -3553,6 +3557,26 @@ impl Tab {
         }
         let _ = Vec2::ZERO;
         (resp, caret_rect)
+    }
+}
+
+/// Snaps a logical point to the nearest physical screen pixel so pre-rasterized
+/// font atlas glyphs and downscaled images render razor-sharp without bilinear blur.
+#[inline]
+fn snap_pos(p: Pos2, ppp: f32) -> Pos2 {
+    let ppp = ppp.max(0.5);
+    pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp)
+}
+
+/// High-quality trilinear texture options (linear filtering + mipmaps) so downscaled
+/// screenshots, diagrams, and PDF pages stay crisp without aliasing grain.
+#[inline]
+fn crisp_image_texture_options() -> egui::TextureOptions {
+    egui::TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..Default::default()
     }
 }
 
