@@ -1,0 +1,36 @@
+name: Validate EZInstall Scripts
+
+on:
+  push:
+    paths:
+      - 'ezinstall.toml'
+      - 'packaging/install.sh'
+      - 'packaging/install.ps1'
+  pull_request:
+    paths:
+      - 'ezinstall.toml'
+      - 'packaging/install.sh'
+      - 'packaging/install.ps1'
+
+jobs:
+  validate-unix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check POSIX sh and bash syntax
+        run: |
+          sh -n "packaging/install.sh"
+          bash -n "packaging/install.sh"
+
+  validate-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check PowerShell syntax and ASCII safety
+        shell: pwsh
+        run: |
+          $raw = [IO.File]::ReadAllBytes("packaging/install.ps1")
+          if ($raw | Where-Object { $_ -gt 127 }) { throw "install.ps1 contains non-ASCII bytes" }
+          $t = $null; $e = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "packaging/install.ps1"), [ref]$t, [ref]$e)
+          if ($e.Count -gt 0) { $e | Format-List; exit 1 }

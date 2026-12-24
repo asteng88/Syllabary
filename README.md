@@ -184,3 +184,28 @@ Released under the **[MIT License](LICENSE)**.
 Crafted with care by **[asteng88](https://github.com/asteng88)** — **[station88retro.com](https://station88retro.com)**
 
 </div>
+
+<!-- ezinstall:start -->
+## Install
+
+**Linux & macOS:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/main/packaging/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/asteng88/Syllabary/main/packaging/install.ps1 | iex
+```
+
+### Uninstall
+
+- **Windows:** Settings › Apps › Installed apps › **syllabary**, or:
+  ```powershell
+  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/main/packaging/install.ps1 | iex
+  ```
+- **Linux & macOS:**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/main/packaging/install.sh | sh -s -- --uninstall
+  ```
+<!-- ezinstall:end -->
