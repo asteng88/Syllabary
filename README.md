@@ -190,22 +190,22 @@ Crafted with care by **[asteng88](https://github.com/asteng88)** — **[station8
 
 **Linux & macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/main/releases/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/asteng88/Syllabary/main/releases/install.ps1 | iex
+irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
 ```
 
 ### Uninstall
 
 - **Windows:** Settings › Apps › Installed apps › **syllabary**, or:
   ```powershell
-  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/main/releases/install.ps1 | iex
+  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
   ```
 - **Linux & macOS:**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/main/releases/install.sh | sh -s -- --uninstall
+  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh -s -- --uninstall
   ```
 <!-- ezinstall:end -->
