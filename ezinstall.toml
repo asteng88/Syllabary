@@ -8,12 +8,12 @@ tagline = "Syllabary — fast, 100% offline desktop word processor and PDF/DOCX 
 homepage = "github.com/asteng88/Syllabary"
 publisher = "station88"
 app_id = "io.github.asteng88.syllabary"
-app_type = "auto"
+app_type = "desktop"
 categories = ["Office"]
 
 [brand]
 theme = "auto"
-animation = "beams"
+animation = "rings"
 icon = "app/assets/icons/syllabary.ico"
 icon_box = true
 icon_size = 30
@@ -28,6 +28,6 @@ env_prefix = "SYLLABARY"
 binaries = ["syllabary"]
 bin_dir_unix = "$HOME/.local/bin"
 modify_path = true
-start_menu = "auto"
+start_menu = "true"
 desktop_shortcut = true
 terminal = false

@@ -4,13 +4,13 @@ on:
   push:
     paths:
       - 'ezinstall.toml'
-      - 'packaging/install.sh'
-      - 'packaging/install.ps1'
+      - 'releases/install.sh'
+      - 'releases/install.ps1'
   pull_request:
     paths:
       - 'ezinstall.toml'
-      - 'packaging/install.sh'
-      - 'packaging/install.ps1'
+      - 'releases/install.sh'
+      - 'releases/install.ps1'
 
 jobs:
   validate-unix:
@@ -19,8 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check POSIX sh and bash syntax
         run: |
-          sh -n "packaging/install.sh"
-          bash -n "packaging/install.sh"
+          sh -n "releases/install.sh"
+          bash -n "releases/install.sh"
 
   validate-windows:
     runs-on: windows-latest
@@ -29,8 +29,8 @@ jobs:
       - name: Check PowerShell syntax and ASCII safety
         shell: pwsh
         run: |
-          $raw = [IO.File]::ReadAllBytes("packaging/install.ps1")
+          $raw = [IO.File]::ReadAllBytes("releases/install.ps1")
           if ($raw | Where-Object { $_ -gt 127 }) { throw "install.ps1 contains non-ASCII bytes" }
           $t = $null; $e = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "packaging/install.ps1"), [ref]$t, [ref]$e)
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "releases/install.ps1"), [ref]$t, [ref]$e)
           if ($e.Count -gt 0) { $e | Format-List; exit 1 }
