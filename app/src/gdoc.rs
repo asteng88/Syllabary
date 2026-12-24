@@ -1070,6 +1070,9 @@ pub fn from_api(v: &Value) -> Document {
                     .to_string(),
                 png_b64: b64,
                 seamless: false,
+                anchor: ImageAnchor::Block,
+                valign: 0,
+                gap_pt: 12.0,
             });
         }
     }

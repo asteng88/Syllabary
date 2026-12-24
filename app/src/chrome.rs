@@ -336,13 +336,35 @@ impl App {
                 if let Some(pdf_mode @ (crate::editor::PdfMode::Read | crate::editor::PdfMode::Edit)) = self.tab_ref().pdf_mode() {
                     let mr = self.mr_palette();
                     let mut sel = if pdf_mode == crate::editor::PdfMode::Edit { 1 } else { 0 };
-                    if modernrust::segmented_pill(ui, &mr, "pdf_mode", &["Read", "Edit"], &mut sel) {
+                    if crate::templates::wide_segmented_pill(ui, &mr, "pdf_mode", &["Read", "Edit"], &mut sel) {
                         let target = if sel == 1 {
                             crate::editor::PdfMode::Edit
                         } else {
                             crate::editor::PdfMode::Read
                         };
                         self.act(Action::SetPdfMode(target));
+                    }
+                    let mut flt_idx = crate::pdf::PdfReadFilter::from_id(&self.cfg.pdf_filter).index();
+                    if crate::templates::wide_segmented_pill(ui, &mr, "pdf_read_filter", &["Original", "Sepia", "Night"], &mut flt_idx) {
+                        self.act(Action::SetPdfFilter(crate::pdf::PdfReadFilter::from_index(flt_idx)));
+                    }
+                    let pages_variant = if self.show_nav {
+                        modernrust::ButtonVariant::Filled
+                    } else {
+                        modernrust::ButtonVariant::Outline
+                    };
+                    if modernrust::modern_button(
+                        ui,
+                        &mr,
+                        "Pages",
+                        modernrust::Role::Primary,
+                        pages_variant,
+                        Some(modernrust::Icon::Layers),
+                    )
+                    .on_hover_text("Toggle PDF Page Thumbnail Rail & Organizer")
+                    .clicked()
+                    {
+                        self.act(Action::ToggleNav);
                     }
                 } else {
                     let mode_r = combo_box_button(ui, th, 108.0, self.mode.label(), FontId::proportional(12.5), "Document mode (Editing / Suggesting / Viewing)");
@@ -554,6 +576,9 @@ impl App {
                 if mitem(ui, th, Icon::New, "Document", "Ctrl+N") {
                     self.act(Action::New);
                 }
+                if mitem(ui, th, Icon::BuildingBlock, "From Templates Gallery…", "") {
+                    self.act(Action::OpenTemplates(0));
+                }
                 ui.separator();
                 ui.label(RichText::new("From a template / building block").small().weak());
                 if mitem(ui, th, Icon::BuildingBlock, "Meeting notes", "") {
@@ -728,6 +753,9 @@ impl App {
             if mitem(ui, th, Icon::Paste, "Paste without formatting", kp.paste_plain()) {
                 self.act(Action::PastePlain);
             }
+            if mitem(ui, th, Icon::Paste, "Clipboard History…", "Ctrl+Shift+V") {
+                self.act(Action::OpenClipboardHistory);
+            }
             ui.separator();
             if mitem(ui, th, Icon::Check, "Select all", "Ctrl+A") {
                 self.act(Action::SelectAll);
@@ -757,6 +785,8 @@ impl App {
                     ("Mode", "▸"),
                     ("Pageless", ""),
                     ("Show print layout", ""),
+                    ("Two-page book spread", ""),
+                    ("Typewriter focus mode", "Ctrl+Shift+T"),
                     ("Show ruler", ""),
                     ("Show outline", "Ctrl+Alt+A"),
                     ("Show comments", ""),
@@ -788,6 +818,15 @@ impl App {
                     self.act(Action::TogglePageless);
                 }
                 self.act(Action::Draft(false));
+            }
+            if mcheck(ui, th, self.cfg.two_page_spread, "Two-page book spread", "") {
+                self.act(Action::ToggleTwoPageSpread);
+            }
+            if mcheck(ui, th, self.cfg.focus_mode, "Typewriter focus mode", "Ctrl+Shift+T") {
+                self.act(Action::ToggleFocusMode);
+            }
+            if mcheck(ui, th, self.md_source_open, "Live Markdown source", "") {
+                self.act(Action::ToggleMarkdownSource);
             }
             if mcheck(ui, th, self.show_ruler, "Show ruler", "") {
                 self.show_ruler = !self.show_ruler;
@@ -1048,6 +1087,7 @@ impl App {
                         ("🟢 Status: Approved", ""),
                         ("🔥 Priority: High", ""),
                         ("⏱ Stopwatch / Focus timer", ""),
+                        ("Customize Smart Chip Styles & Colors…", ""),
                     ],
                 );
                 if mitem(ui, th, Icon::SmartChip, "Today's date", "@today") {
@@ -1079,6 +1119,10 @@ impl App {
                 }
                 if mitem_plain(ui, th, "⏱ Stopwatch / Focus timer", "") {
                     self.act(Action::InsertSmartChip("timer"));
+                }
+                ui.separator();
+                if mitem(ui, th, Icon::Preferences, "Customize Smart Chip Styles & Colors…", "") {
+                    self.act(Action::OpenSmartChipDesigner(None));
                 }
             });
             ui.separator();
@@ -1491,6 +1535,18 @@ impl App {
             if mitem(ui, th, Icon::WordCount, "Word count", kp.word_count()) {
                 self.act(Action::Dialog(Dialog::WordCount));
             }
+            if mitem(ui, th, Icon::WordCount, "Writing Analytics & Word Goal…", "") {
+                self.act(Action::OpenAnalytics);
+            }
+            if mitem(ui, th, Icon::CopyDoc, "Compare Documents (Redline Diff)…", "") {
+                self.act(Action::OpenCompare);
+            }
+            if mitem(ui, th, Icon::BuildingBlock, "Templates & Text Snippets…", "") {
+                self.act(Action::OpenTemplates(1));
+            }
+            if mitem(ui, th, Icon::Citation, "Footnotes & Citation Manager…", "") {
+                self.act(Action::OpenFootnotesCitations(0));
+            }
             if mcheck(ui, th, self.cfg.live_word_count, "Display word count while typing", "") {
                 self.act(Action::ToggleLiveWordCount);
             }
@@ -1524,6 +1580,8 @@ impl App {
             let mut win_entries: Vec<(&str, &str)> = vec![
                 ("New Document Tab", "Ctrl+N"),
                 ("Duplicate Tab", ""),
+                ("Split View Side-by-Side", ""),
+                ("Swap Split Panes", ""),
                 ("Close Tab", kp.close_tab()),
                 ("Close All Tabs", ""),
                 ("Next Tab", "Ctrl+Tab"),
@@ -1537,6 +1595,12 @@ impl App {
             }
             if mitem(ui, th, Icon::CopyDoc, "Duplicate Tab", "") {
                 self.act(Action::MakeCopy);
+            }
+            if mcheck(ui, th, self.split_tab.is_some(), "Split View Side-by-Side", "") {
+                self.act(Action::ToggleSplitView);
+            }
+            if self.split_tab.is_some() && mitem_plain(ui, th, "Swap Split Panes", "") {
+                self.act(Action::SwapSplitPanes);
             }
             if mitem(ui, th, Icon::Close, "Close Tab", kp.close_tab()) {
                 let i = self.active;
@@ -1615,6 +1679,109 @@ impl App {
         b!(Icon::Undo, "Undo (Ctrl+Z)", false, can_undo, Action::Undo);
         b!(Icon::Redo, "Redo (Ctrl+Y)", false, can_redo, Action::Redo);
         b!(Icon::Print, "Print (Ctrl+P)", false, true, Action::Print);
+
+        // Dedicated PDF Studio Markup toolbar when viewing an Exact PDF
+        if let Some((active_tool, annot_count)) = self
+            .tab_ref()
+            .pdf_view
+            .as_ref()
+            .filter(|pv| pv.is_exact())
+            .map(|pv| (pv.annot_tool, pv.annotations.len()))
+        {
+            let mr = self.mr_palette();
+            sep(ui, th);
+            let zoom_lbl = match self.zoom_mode {
+                ZoomMode::PageWidth => "Fit".to_string(),
+                _ => format!("{}%", (zoom * 100.0).round() as i32),
+            };
+            let zoom_r = combo_box_button(ui, th, 64.0, &zoom_lbl, FontId::proportional(12.5), "Zoom");
+            egui::Popup::menu(&zoom_r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                if ui.selectable_label(self.zoom_mode == ZoomMode::PageWidth, "Fit").clicked() {
+                    self.act(Action::ZoomMode(ZoomMode::PageWidth));
+                    ui.close();
+                }
+                ui.separator();
+                for z in [50, 75, 90, 100, 125, 150, 200] {
+                    let sel = self.zoom_mode == ZoomMode::Percent && (self.zoom * 100.0).round() as i32 == z;
+                    if ui.selectable_label(sel, format!("{z}%")).clicked() {
+                        self.act(Action::SetZoom(z as f32 / 100.0));
+                        ui.close();
+                    }
+                }
+            });
+            sep(ui, th);
+
+            let hl_v = if active_tool == crate::pdf_annot::PdfAnnotTool::Highlight {
+                modernrust::ButtonVariant::Filled
+            } else {
+                modernrust::ButtonVariant::Outline
+            };
+            if modernrust::modern_button(ui, &mr, "Highlight", modernrust::Role::Warning, hl_v, Some(modernrust::Icon::Edit))
+                .on_hover_text("Drag on PDF page to add a yellow highlight")
+                .clicked()
+            {
+                self.act(Action::SetPdfAnnotTool(crate::pdf_annot::PdfAnnotTool::Highlight));
+            }
+
+            let note_v = if active_tool == crate::pdf_annot::PdfAnnotTool::StickyNote {
+                modernrust::ButtonVariant::Filled
+            } else {
+                modernrust::ButtonVariant::Outline
+            };
+            if modernrust::modern_button(ui, &mr, "Sticky Note", modernrust::Role::Info, note_v, Some(modernrust::Icon::Plus))
+                .on_hover_text("Click on PDF page to drop an editable sticky note")
+                .clicked()
+            {
+                self.act(Action::SetPdfAnnotTool(crate::pdf_annot::PdfAnnotTool::StickyNote));
+            }
+
+            let sig_v = if active_tool == crate::pdf_annot::PdfAnnotTool::Signature {
+                modernrust::ButtonVariant::Filled
+            } else {
+                modernrust::ButtonVariant::Outline
+            };
+            if modernrust::modern_button(ui, &mr, "Sign…", modernrust::Role::Primary, sig_v, Some(modernrust::Icon::Edit))
+                .on_hover_text("Open Handwritten Signature Pad to draw or stamp a saved signature")
+                .clicked()
+            {
+                self.act(Action::OpenSignaturePad);
+            }
+
+            let red_v = if active_tool == crate::pdf_annot::PdfAnnotTool::Redact {
+                modernrust::ButtonVariant::Filled
+            } else {
+                modernrust::ButtonVariant::Outline
+            };
+            if modernrust::modern_button(ui, &mr, "Redact", modernrust::Role::Danger, red_v, Some(modernrust::Icon::Close))
+                .on_hover_text("Drag to permanently redact text & content (burned black on Save)")
+                .clicked()
+            {
+                self.act(Action::SetPdfAnnotTool(crate::pdf_annot::PdfAnnotTool::Redact));
+            }
+
+            if annot_count > 0
+                && modernrust::modern_button(
+                    ui,
+                    &mr,
+                    &format!("Clear ({annot_count})"),
+                    modernrust::Role::Secondary,
+                    modernrust::ButtonVariant::Ghost,
+                    Some(modernrust::Icon::Trash),
+                )
+                .on_hover_text("Remove all unsaved PDF annotations")
+                .clicked()
+            {
+                self.act(Action::ClearPdfAnnotations);
+            }
+
+            let hint = active_tool.hint();
+            if !hint.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(hint).size(11.5).color(th.accent).strong());
+            }
+            return;
+        }
+
         b!(Icon::Spell, &format!("Spelling and grammar check ({})", kp.spellcheck()), matches!(self.dialog, Dialog::Spell(_)), self.speller.available(), Action::Dialog(Dialog::Spell(0)));
         b!(Icon::Painter, "Paint format", self.painter_style.is_some(), true, Action::FormatPainter);
 
@@ -1980,6 +2147,24 @@ impl App {
                 None => format!("{words} words · {chars} chars"),
             };
             pill(ui, wc_str, false);
+            if self.cfg.word_goal > 0 {
+                let pct = ((words as f32 / self.cfg.word_goal as f32) * 100.0).min(100.0);
+                let goal_lbl = format!("Goal {words}/{} ({pct:.0}%)", self.cfg.word_goal);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(goal_lbl).size(11.2).color(if pct >= 100.0 {
+                            Color32::from_rgb(22, 163, 74)
+                        } else {
+                            th.accent
+                        }))
+                        .frame(false),
+                    )
+                    .on_hover_text("Click to open Writing Analytics & Word Goal")
+                    .clicked()
+                {
+                    self.act(Action::OpenAnalytics);
+                }
+            }
             pill(ui, format!("{font} {} pt · {style}", st.size), false);
             if let Some(p_str) = path {
                 ui.label(RichText::new(p_str).size(11.5).color(th.subtle.gamma_multiply(0.85)));
@@ -2000,6 +2185,62 @@ impl App {
                     .clicked()
                 {
                     self.act(Action::CheckForUpdates);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.md_source_open { "MD ●" } else { "MD" })
+                                .size(11.2)
+                                .color(if self.md_source_open { th.accent } else { th.subtle }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Toggle Live Markdown Source ↔ WYSIWYG Split")
+                    .clicked()
+                {
+                    self.act(Action::ToggleMarkdownSource);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.split_tab.is_some() { "Split ●" } else { "Split" })
+                                .size(11.2)
+                                .color(if self.split_tab.is_some() { th.accent } else { th.subtle }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Toggle Side-by-Side Split View (PDF Reference + Editor)")
+                    .clicked()
+                {
+                    self.act(Action::ToggleSplitView);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.cfg.focus_mode { "Focus ●" } else { "Focus" })
+                                .size(11.2)
+                                .color(if self.cfg.focus_mode { th.accent } else { th.subtle }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Toggle Typewriter Focus Mode (Ctrl+Shift+T)")
+                    .clicked()
+                {
+                    self.act(Action::ToggleFocusMode);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.cfg.two_page_spread { "2-Page ●" } else { "2-Page" })
+                                .size(11.2)
+                                .color(if self.cfg.two_page_spread { th.accent } else { th.subtle }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Toggle Two-Page Book Spread")
+                    .clicked()
+                {
+                    self.act(Action::ToggleTwoPageSpread);
                 }
                 sep(ui, th);
                 let pct_txt = format!("{}%", (zoom * 100.0).round() as i32);
@@ -2133,8 +2374,12 @@ impl App {
         }
     }
 
-    /// Google Docs Document Outline & Summary sidebar.
+    /// Google Docs Document Outline & Summary sidebar (or PDF Page Thumbnail Organizer for Exact PDFs).
     pub fn nav_pane(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        if self.tab_ref().pdf_view.as_ref().is_some_and(|pv| pv.is_exact()) {
+            self.pdf_pages_pane(ui, th);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Document Outline").strong().color(th.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2190,47 +2435,74 @@ impl App {
             }
         }
         let bookmarks = t.doc.bookmarks.clone();
+        let collapsed_copy = t.collapsed_headings.clone();
         let current = heads.iter().rev().find(|h| h.0 <= caret_p).map(|h| h.0);
+        let mut toggle_fold: Option<usize> = None;
+        let mut hidden_below_level: Option<usize> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if heads.is_empty() {
                 ui.label(RichText::new("Headings you add (Title, Heading 1–3) appear here so you can jump between sections.").weak().size(12.0));
             }
-            for (i, level, text) in heads {
+            for (hi, &(i, level, ref text)) in heads.iter().enumerate() {
+                if let Some(hl) = hidden_below_level {
+                    if level > hl {
+                        continue;
+                    }
+                    hidden_below_level = None;
+                }
+                let is_collapsed = collapsed_copy.contains(&i);
+                if is_collapsed {
+                    hidden_below_level = Some(level);
+                }
                 let is_cur = current == Some(i);
-                let indent_px = level.saturating_sub(1) as f32 * 12.0;
-                let row_w = ui.available_width();
-                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
-                let p = ui.painter();
-                if is_cur {
-                    p.rect_filled(rect, 6.0, th.accent_soft);
-                    let bar = egui::Rect::from_min_max(pos2(rect.min.x + 2.0, rect.min.y + 5.0), pos2(rect.min.x + 5.0, rect.max.y - 5.0));
-                    p.rect_filled(bar, 1.5, th.accent);
-                } else if resp.hovered() {
-                    p.rect_filled(rect, 6.0, th.hover);
-                }
-                let short: String = if text.chars().count() > 32 {
-                    text.chars().take(30).collect::<String>() + "…"
-                } else {
-                    text
-                };
-                let font_id = FontId::proportional(if level == 0 { 13.0 } else if level == 1 { 12.5 } else { 12.0 });
-                let col = if is_cur {
-                    th.accent
-                } else if level <= 1 {
-                    th.text
-                } else {
-                    th.subtle
-                };
-                p.text(
-                    pos2(rect.min.x + 10.0 + indent_px, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    short,
-                    font_id,
-                    col,
-                );
-                if resp.clicked() {
-                    self.act(Action::GoToPara(i));
-                }
+                let indent_px = level.saturating_sub(1) as f32 * 10.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(indent_px);
+                    let fold_lbl = if is_collapsed { "▸" } else { "▾" };
+                    if ui
+                        .add(egui::Button::new(RichText::new(fold_lbl).size(10.5).color(th.subtle)).frame(false))
+                        .on_hover_text(if is_collapsed { "Expand section in outline" } else { "Collapse section in outline" })
+                        .clicked()
+                    {
+                        toggle_fold = Some(i);
+                    }
+                    let short: String = if text.chars().count() > 22 {
+                        text.chars().take(20).collect::<String>() + "…"
+                    } else {
+                        text.clone()
+                    };
+                    let font_id = FontId::proportional(if level == 0 { 12.8 } else if level == 1 { 12.2 } else { 11.8 });
+                    let col = if is_cur {
+                        th.accent
+                    } else if level <= 1 {
+                        th.text
+                    } else {
+                        th.subtle
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(short).font(font_id).color(col))
+                                .fill(if is_cur { th.accent_soft } else { Color32::TRANSPARENT })
+                                .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        self.act(Action::GoToPara(i));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if hi + 1 < heads.len()
+                            && ui.small_button("▼").on_hover_text("Move entire section down").clicked()
+                        {
+                            self.act(Action::MoveSection { para: i, up: false });
+                        }
+                        if hi > 0
+                            && ui.small_button("▲").on_hover_text("Move entire section up").clicked()
+                        {
+                            self.act(Action::MoveSection { para: i, up: true });
+                        }
+                    });
+                });
             }
             if !bookmarks.is_empty() {
                 ui.separator();
@@ -2242,6 +2514,224 @@ impl App {
                 }
             }
         });
+        if let Some(p) = toggle_fold {
+            let t = self.tab();
+            if !t.collapsed_headings.remove(&p) {
+                t.collapsed_headings.insert(p);
+            }
+        }
+    }
+
+    /// PDF Page Thumbnail Rail & Page Organizer (reorder, rotate, delete, extract, merge).
+    fn pdf_pages_pane(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        let mr = self.mr_palette();
+        let filter = crate::pdf::PdfReadFilter::from_id(&self.cfg.pdf_filter);
+        let (page_count, sel_count, cur_page, tab_id) = {
+            let t = self.tab_ref();
+            let (pc, sc) = t
+                .pdf_view
+                .as_ref()
+                .map(|pv| (pv.page_order.len(), pv.selected_pages.len()))
+                .unwrap_or((0, 0));
+            (pc, sc, t.current_page, t.id)
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("PDF Pages ({page_count})")).strong().color(th.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (r, cr) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                if cr.hovered() {
+                    ui.painter().rect_filled(r, 4.0, th.hover);
+                }
+                icons::draw(ui.painter(), r.shrink(4.0), Icon::Close, th.subtle, th.accent);
+                if cr.on_hover_text("Close page rail").clicked() {
+                    self.act(Action::ToggleNav);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        // Organizer actions: Merge & Extract
+        ui.horizontal(|ui| {
+            if modernrust::modern_button(
+                ui,
+                &mr,
+                "Merge…",
+                modernrust::Role::Primary,
+                modernrust::ButtonVariant::Outline,
+                Some(modernrust::Icon::Plus),
+            )
+            .on_hover_text("Append all pages from another PDF into this document")
+            .clicked()
+            {
+                self.act(Action::PdfMerge);
+            }
+            let extract_lbl = if sel_count > 0 {
+                format!("Extract ({sel_count})")
+            } else {
+                "Extract…".into()
+            };
+            if modernrust::modern_button(
+                ui,
+                &mr,
+                &extract_lbl,
+                modernrust::Role::Secondary,
+                modernrust::ButtonVariant::Outline,
+                Some(modernrust::Icon::Download),
+            )
+            .on_hover_text("Save selected page(s) (or current page) as a new PDF")
+            .clicked()
+            {
+                self.act(Action::PdfExtractSelected);
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        // Track deferred organizer mutations
+        let mut jump_to: Option<usize> = None;
+        let mut toggle_sel: Option<usize> = None;
+        let mut move_op: Option<(usize, usize)> = None;
+        let mut rotate_op: Option<usize> = None;
+        let mut delete_op: Option<usize> = None;
+
+        let ctx = ui.ctx().clone();
+        let panel_w = ui.available_width();
+        let card_inner_w = (panel_w - 28.0).clamp(140.0, 310.0);
+        egui::ScrollArea::vertical().id_salt("pdf_thumb_rail").auto_shrink([false, false]).show(ui, |ui| {
+            for idx in 0..page_count {
+                let (dims, is_selected, rot_deg) = {
+                    let t = self.tab_ref();
+                    let Some(pv) = t.pdf_view.as_ref() else { continue };
+                    let Some(pref) = pv.page_order.get(idx) else { continue };
+                    (pref.display_dims(), pv.selected_pages.contains(&idx), pref.rotation_deg)
+                };
+                let is_cur = cur_page == idx;
+                let aspect = (dims.1 / dims.0.max(1.0)).clamp(0.45, 2.0);
+                let thumb_w = (card_inner_w - 12.0).clamp(90.0, 175.0);
+                let thumb_h = thumb_w * aspect;
+
+                let card_bg = if is_selected {
+                    th.accent_soft
+                } else if is_cur {
+                    th.hover
+                } else {
+                    th.palette.surface
+                };
+                let card_border = if is_cur || is_selected { th.accent } else { th.border };
+
+                egui::Frame::new()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(if is_cur || is_selected { 1.5 } else { 1.0 }, card_border))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        ui.set_max_width(card_inner_w);
+                        // Top row: checkbox + page number + quick actions
+                        ui.horizontal(|ui| {
+                            let mut checked = is_selected;
+                            if ui.checkbox(&mut checked, "").on_hover_text("Select page for extraction").changed() {
+                                toggle_sel = Some(idx);
+                            }
+                            let rot_badge = if rot_deg > 0 { format!(" · {rot_deg}°") } else { String::new() };
+                            ui.label(
+                                RichText::new(format!("Page {}{}", idx + 1, rot_badge))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if is_cur { th.accent } else { th.text }),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if page_count > 1 && ui.small_button("✕").on_hover_text("Delete page").clicked() {
+                                    delete_op = Some(idx);
+                                }
+                                if ui.small_button("↻").on_hover_text("Rotate 90° clockwise").clicked() {
+                                    rotate_op = Some(idx);
+                                }
+                                if idx + 1 < page_count && ui.small_button("▼").on_hover_text("Move page down").clicked() {
+                                    move_op = Some((idx, idx + 1));
+                                }
+                                if idx > 0 && ui.small_button("▲").on_hover_text("Move page up").clicked() {
+                                    move_op = Some((idx, idx - 1));
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        // Centered thumbnail preview (only render when visible in scroll viewport)
+                        ui.vertical_centered(|ui| {
+                            let (trect, tresp) = ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::click());
+                            if ui.is_rect_visible(trect.expand(120.0)) {
+                                let tid = self
+                                    .tab()
+                                    .pdf_view
+                                    .as_mut()
+                                    .and_then(|pv| pv.thumbnail_texture(&ctx, tab_id, idx, filter));
+                                if let Some(tid) = tid {
+                                    ui.painter().image(
+                                        tid,
+                                        trect,
+                                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().rect_filled(trect, 2.0, Color32::WHITE);
+                                }
+                                ui.painter().rect_stroke(trect, 2.0, Stroke::new(1.0, th.border), egui::StrokeKind::Outside);
+                            }
+                            if tresp.clicked() {
+                                if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                                    toggle_sel = Some(idx);
+                                } else {
+                                    jump_to = Some(idx);
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
+
+        if let Some(idx) = jump_to {
+            let t = self.tab();
+            t.current_page = idx;
+            t.scroll_to_page = Some(idx);
+        }
+        if let Some(idx) = toggle_sel {
+            if let Some(pv) = self.tab().pdf_view.as_mut() {
+                if !pv.selected_pages.remove(&idx) {
+                    pv.selected_pages.insert(idx);
+                }
+            }
+        }
+        if let Some((from, to)) = move_op {
+            let moved = self.tab().pdf_view.as_mut().is_some_and(|pv| pv.move_page(from, to));
+            if moved {
+                let t = self.tab();
+                t.dirty = true;
+                t.current_page = to;
+                t.scroll_to_page = Some(to);
+                self.toast(format!("Moved page {} → {}", from + 1, to + 1));
+            }
+        }
+        if let Some(idx) = rotate_op {
+            let rotated = self.tab().pdf_view.as_mut().is_some_and(|pv| pv.rotate_page(idx, 90));
+            if rotated {
+                self.tab().dirty = true;
+                self.toast(format!("Rotated page {} by 90°", idx + 1));
+            }
+        }
+        if let Some(idx) = delete_op {
+            let deleted = self.tab().pdf_view.as_mut().is_some_and(|pv| pv.delete_page(idx));
+            if deleted {
+                let t = self.tab();
+                t.dirty = true;
+                if t.current_page >= idx && t.current_page > 0 {
+                    t.current_page -= 1;
+                }
+                self.toast(format!("Deleted page {}", idx + 1));
+            }
+        }
     }
 
     /// Google Docs Right Sidebar: Comments & Suggested Edits.
@@ -2981,7 +3471,7 @@ impl App {
                 ui.label("Justification:")
                     .on_hover_text("Full = classic line-by-line justification. Smart = Knuth-Plass Paragraph Composer with word-space shrinking & subtle letter-spacing balance.");
                 let mut just_sel = if cfg.smart_justify { 1 } else { 0 };
-                if modernrust::segmented_pill(ui, &mr, "settings_pane_justify_mode", &["Full", "Smart"], &mut just_sel) {
+                if crate::templates::wide_segmented_pill(ui, &mr, "settings_pane_justify_mode", &["Full", "Smart"], &mut just_sel) {
                     cfg.smart_justify = just_sel == 1;
                 }
             });

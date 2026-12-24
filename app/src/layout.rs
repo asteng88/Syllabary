@@ -8,8 +8,8 @@ use eframe::egui::{
 use std::sync::Arc;
 
 use crate::doc::{
-    lerp_rgb, Align, CellBorders, CellVAlign, CharStyle, Document, ListKind, Para, TabKind,
-    TabStop, TableCellSpec,
+    lerp_rgb, Align, CellBorders, CellVAlign, CharStyle, Document, ImageAnchor, ListKind, Para,
+    TabKind, TabStop, TableCellSpec,
 };
 use crate::fonts::FontBook;
 
@@ -56,15 +56,29 @@ pub struct LayoutCell {
     pub wrap_text: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct LayoutImage {
+    pub para: usize,
+    pub image_id: u64,
+    pub page: usize,
+    /// Image frame rectangle (excluding caption) relative to the page's content box.
+    pub img_rect: Rect,
+    /// Full image + caption bounding box relative to the page's content box.
+    pub full_rect: Rect,
+    pub anchor: ImageAnchor,
+}
+
 pub struct PageLayout {
     pub lines: Vec<Line>,
     pub cells: Vec<LayoutCell>,
+    pub images: Vec<LayoutImage>,
     pub pages: usize,
     pub ppi: f32,
     pub page_size: Vec2,
     pub content_offset: Vec2,
     pub content_size: Vec2,
     pub draft: bool,
+    pub two_page: bool,
 }
 
 pub fn color(c: [u8; 3]) -> Color32 {
@@ -492,9 +506,20 @@ fn build_job(
             *lead = 0.0;
             buf.clear();
         };
+    let syn_cols = if para.fmt.code_lang > 0 {
+        Some(crate::syntax::highlight_line(
+            crate::syntax::CodeLang::from_id(para.fmt.code_lang),
+            &para.text,
+        ))
+    } else {
+        None
+    };
     for i in from..to {
         let raw = para.text[i];
-        let st = style_for(&para.styles[i]);
+        let mut st = style_for(&para.styles[i]);
+        if let Some(sc) = &syn_cols {
+            st.color = sc[i];
+        }
         let mut ch = if raw == '\t' { ' ' } else { raw };
         let mut small = false;
         if st.caps != 0 && ch.is_lowercase() {
@@ -628,9 +653,20 @@ fn build_smart_justified_line_job(
         }
         buf.clear();
     };
+    let syn_cols = if para.fmt.code_lang > 0 {
+        Some(crate::syntax::highlight_line(
+            crate::syntax::CodeLang::from_id(para.fmt.code_lang),
+            &para.text,
+        ))
+    } else {
+        None
+    };
     for i in from..to {
         let raw = para.text[i];
-        let st = style_for(&para.styles[i]);
+        let mut st = style_for(&para.styles[i]);
+        if let Some(sc) = &syn_cols {
+            st.color = sc[i];
+        }
         let mut ch = if raw == '\t' { ' ' } else { raw };
         let mut small = false;
         if st.caps != 0 && ch.is_lowercase() {
@@ -1125,6 +1161,149 @@ fn word_natural_line_h(para: &Para, start: usize, end: usize, pt: f32, fallback:
     }
 }
 
+struct ShapedImage {
+    para: usize,
+    image_id: u64,
+    img_x: f32,
+    img_top_off: f32,
+    pad_top: f32,
+    img_w: f32,
+    img_h: f32,
+    total_h: f32,
+    anchor: ImageAnchor,
+}
+
+/// Shapes a paragraph together with any standalone or joined (`JoinLeft`/`JoinRight`/`Inline`) image.
+/// Returns `(lines, optional_image, text_top_offset, combined_block_height)`.
+#[allow(clippy::too_many_arguments)]
+fn shape_para_with_image(
+    fonts: &mut egui::epaint::text::FontsView<'_>,
+    doc: &Document,
+    book: &FontBook,
+    pi: usize,
+    base_x: f32,
+    base_avail: f32,
+    ppi: f32,
+    wrap_text: bool,
+) -> (Vec<Line>, Option<ShapedImage>, f32, f32) {
+    let para = &doc.paras[pi];
+    let fmt = para.fmt;
+    let pt = ppi / 72.0;
+    let zoom = (ppi / BASE_PPI).max(0.25);
+
+    if fmt.image_id > 0 {
+        if let Some(img) = doc.image(fmt.image_id) {
+            let (left_in, first_in) = doc.indents_in(&fmt);
+            let left = left_in * ppi;
+            let first = first_in * ppi;
+            let right = fmt.right_in * ppi;
+            let block_left = (left + first.min(0.0)).max(0.0);
+            let avail = (base_avail - block_left - right).max(8.0);
+            let pad_top = if img.seamless { 1.0 * pt } else { 3.0 * pt };
+
+            if img.anchor == ImageAnchor::Block {
+                if let Some((img_w, img_h, _cap_h, total_h)) = image_box(doc, fmt.image_id, avail, ppi) {
+                    let mut job = LayoutJob::default();
+                    job.append(" ", 0.0, text_format(book, &para.end_style, ppi));
+                    let galley = fonts.layout_job(job);
+                    let offset = match fmt.align {
+                        Align::Left | Align::Justify => 0.0,
+                        Align::Center => ((avail - img_w) * 0.5).max(0.0),
+                        Align::Right => (avail - img_w).max(0.0),
+                    };
+                    let img_x = base_x + block_left + offset;
+                    let line = Line {
+                        para: pi,
+                        start: 0,
+                        end: para.len(),
+                        page: 0,
+                        x: img_x,
+                        y: 0.0,
+                        height: total_h,
+                        galley: single_row(&galley, 0, para, 0, para.len()),
+                        xs: vec![0.0, img_w],
+                        first_in_para: true,
+                        last_in_para: true,
+                        marker: None,
+                        marker_x: base_x + block_left,
+                        leaders: Vec::new(),
+                    };
+                    let simg = ShapedImage {
+                        para: pi,
+                        image_id: img.id,
+                        img_x,
+                        img_top_off: 0.0,
+                        pad_top,
+                        img_w,
+                        img_h,
+                        total_h,
+                        anchor: ImageAnchor::Block,
+                    };
+                    return (vec![line], Some(simg), 0.0, total_h);
+                }
+            } else {
+                // Joined / Inline image anchored directly alongside this paragraph's text!
+                let max_img_w = (avail * 0.72).max(32.0 * zoom);
+                if let Some((img_w, img_h, _cap_h, total_h)) = image_box(doc, fmt.image_id, max_img_w, ppi) {
+                    let gap = img.gap_pt.clamp(4.0, 48.0) * pt;
+                    let (img_x, text_base_x, text_avail) = match img.anchor {
+                        ImageAnchor::JoinRight => {
+                            let ta = (base_avail - right - img_w - gap).max(40.0 * zoom);
+                            let ix = base_x + (base_avail - right - img_w).max(0.0);
+                            (ix, base_x, ta)
+                        }
+                        ImageAnchor::JoinLeft | ImageAnchor::Inline | ImageAnchor::Block => {
+                            let ix = base_x + block_left;
+                            let tx = base_x + block_left + img_w + gap;
+                            let ta = (base_avail - block_left - img_w - gap).max(40.0 * zoom);
+                            (ix, tx, ta)
+                        }
+                    };
+                    let p_lines = shape_para_lines(fonts, doc, book, pi, text_base_x, text_avail, ppi, wrap_text, true);
+                    let text_h: f32 = p_lines.iter().map(|l| l.height).sum();
+                    let combined_h = text_h.max(total_h);
+                    let eff_valign = if img.anchor == ImageAnchor::Inline && img.valign == 0 {
+                        1
+                    } else {
+                        img.valign
+                    };
+                    let (img_top_off, text_top_off) = if total_h > text_h {
+                        let toff = match eff_valign {
+                            1 => (total_h - text_h) * 0.5,
+                            2 => total_h - text_h,
+                            _ => 0.0,
+                        };
+                        (0.0, toff)
+                    } else {
+                        let ioff = match eff_valign {
+                            1 => (text_h - total_h) * 0.5,
+                            2 => text_h - total_h,
+                            _ => 0.0,
+                        };
+                        (ioff, 0.0)
+                    };
+                    let simg = ShapedImage {
+                        para: pi,
+                        image_id: img.id,
+                        img_x,
+                        img_top_off,
+                        pad_top,
+                        img_w,
+                        img_h,
+                        total_h,
+                        anchor: img.anchor,
+                    };
+                    return (p_lines, Some(simg), text_top_off, combined_h);
+                }
+            }
+        }
+    }
+
+    let p_lines = shape_para_lines(fonts, doc, book, pi, base_x, base_avail, ppi, wrap_text, false);
+    let text_h: f32 = p_lines.iter().map(|l| l.height).sum();
+    (p_lines, None, 0.0, text_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_para_lines(
     fonts: &mut egui::epaint::text::FontsView<'_>,
@@ -1135,6 +1314,7 @@ fn shape_para_lines(
     base_avail: f32,
     ppi: f32,
     wrap_text: bool,
+    skip_block_image: bool,
 ) -> Vec<Line> {
     let para = &doc.paras[pi];
     let fmt = para.fmt;
@@ -1159,7 +1339,7 @@ fn shape_para_lines(
         }
     };
 
-    if fmt.image_id > 0 {
+    if fmt.image_id > 0 && !skip_block_image {
         let block_left = (left + first.min(0.0)).max(0.0);
         let avail = (base_avail - block_left - right).max(8.0);
         if let Some((img_w, _img_h, _cap_h, total_h)) = image_box(doc, fmt.image_id, avail, ppi) {
@@ -1432,6 +1612,7 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
     let pt = ppi / 72.0;
     let mut lines: Vec<Line> = Vec::new();
     let mut cells: Vec<LayoutCell> = Vec::new();
+    let mut images: Vec<LayoutImage> = Vec::new();
     let mut page = 0usize;
     let mut y = 0.0f32;
 
@@ -1448,11 +1629,12 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                 if y > 0.0 {
                     y += fmt.space_before * pt;
                 }
-                let para_lines = shape_para_lines(fonts, doc, book, pi, 0.0, content_size.x, ppi, true);
-                let para_total_h: f32 = para_lines.iter().map(|l| l.height).sum();
+                let (para_lines, shaped_img, text_top_off, para_total_h) =
+                    shape_para_with_image(fonts, doc, book, pi, 0.0, content_size.x, ppi, true);
                 if !draft && y > 0.0 {
-                    // keep_lines: keep all lines of this paragraph together on one page
-                    let break_keep_lines = fmt.keep_lines
+                    // keep_lines (or any anchored image block): keep image + text welded on one page
+                    let atomic_img = shaped_img.is_some();
+                    let break_keep_lines = (fmt.keep_lines || atomic_img)
                         && y + para_total_h > content_size.y
                         && para_total_h <= content_size.y;
                     // keep_next: keep this paragraph with at least the first line of the next paragraph
@@ -1461,7 +1643,8 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                         && doc.paras[pi + 1].fmt.table_id == 0
                         && !doc.paras[pi + 1].fmt.page_break_before
                     {
-                        let next_lines = shape_para_lines(fonts, doc, book, pi + 1, 0.0, content_size.x, ppi, true);
+                        let (next_lines, _, _, _) =
+                            shape_para_with_image(fonts, doc, book, pi + 1, 0.0, content_size.x, ppi, true);
                         let next_first_h = next_lines.first().map_or(0.0, |l| l.height);
                         let needed = para_total_h
                             + fmt.space_after * pt
@@ -1475,6 +1658,31 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                         page += 1;
                         y = 0.0;
                     }
+                }
+                if let Some(simg) = shaped_img {
+                    // Atomic joined/block image + paragraph: keep lines & image locked together at `y`
+                    let block_y = y;
+                    let img_top = block_y + simg.img_top_off;
+                    let full_rect = Rect::from_min_size(Pos2::new(simg.img_x, img_top), Vec2::new(simg.img_w, simg.total_h));
+                    let img_rect = Rect::from_min_size(Pos2::new(simg.img_x, img_top + simg.pad_top), Vec2::new(simg.img_w, simg.img_h));
+                    images.push(LayoutImage {
+                        para: simg.para,
+                        image_id: simg.image_id,
+                        page,
+                        img_rect,
+                        full_rect,
+                        anchor: simg.anchor,
+                    });
+                    let mut cur_y = block_y + text_top_off;
+                    for mut l in para_lines {
+                        l.page = page;
+                        l.y = cur_y;
+                        cur_y += l.height;
+                        lines.push(l);
+                    }
+                    y = block_y + para_total_h + fmt.space_after * pt;
+                    pi += 1;
+                    continue;
                 }
                 // Widow / orphan control (Word `w:widowControl`, Google Docs `avoidWidowAndOrphan`)
                 let mut force_break_at: Option<usize> = None;
@@ -1579,6 +1787,7 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                     natural_h: f32,
                     spec: TableCellSpec,
                     lines: Vec<Line>,
+                    images: Vec<LayoutImage>,
                 }
 
                 let mut shaped_cells: Vec<ShapedCell> = Vec::with_capacity(num_cols);
@@ -1599,18 +1808,32 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                     let inner_avail = (cell_w - pad_l - pad_r).max(6.0 * zoom);
 
                     let mut cell_lines: Vec<Line> = Vec::new();
+                    let mut cell_images: Vec<LayoutImage> = Vec::new();
                     let mut local_y = pad_t;
                     for p_idx in pi..tbl_end {
                         let pfmt = doc.paras[p_idx].fmt;
                         if pfmt.table_row as usize == r_idx && pfmt.table_col as usize == c_idx {
                             local_y += pfmt.space_before * pt;
-                            let p_lines = shape_para_lines(fonts, doc, book, p_idx, cell_x + pad_l, inner_avail, ppi, spec.wrap_text);
+                            let (p_lines, simg_opt, text_top_off, block_h) =
+                                shape_para_with_image(fonts, doc, book, p_idx, cell_x + pad_l, inner_avail, ppi, spec.wrap_text);
+                            if let Some(simg) = simg_opt {
+                                let img_top = local_y + simg.img_top_off;
+                                cell_images.push(LayoutImage {
+                                    para: simg.para,
+                                    image_id: simg.image_id,
+                                    page: 0,
+                                    img_rect: Rect::from_min_size(Pos2::new(simg.img_x, img_top + simg.pad_top), Vec2::new(simg.img_w, simg.img_h)),
+                                    full_rect: Rect::from_min_size(Pos2::new(simg.img_x, img_top), Vec2::new(simg.img_w, simg.total_h)),
+                                    anchor: simg.anchor,
+                                });
+                            }
+                            let mut cur_y = local_y + text_top_off;
                             for mut l in p_lines {
-                                l.y = local_y;
-                                local_y += l.height;
+                                l.y = cur_y;
+                                cur_y += l.height;
                                 cell_lines.push(l);
                             }
-                            local_y += pfmt.space_after * pt;
+                            local_y += block_h + pfmt.space_after * pt;
                         }
                     }
                     let text_h = (local_y - pad_t).max(0.0);
@@ -1625,6 +1848,7 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                         natural_h,
                         spec,
                         lines: cell_lines,
+                        images: cell_images,
                     });
                     cell_x += cell_w;
                 }
@@ -1678,6 +1902,12 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
                         l.y += y + dy;
                         lines.push(l);
                     }
+                    for mut ci in sc.images {
+                        ci.page = page;
+                        ci.img_rect = ci.img_rect.translate(Vec2::new(0.0, y + dy));
+                        ci.full_rect = ci.full_rect.translate(Vec2::new(0.0, y + dy));
+                        images.push(ci);
+                    }
                     let cell_rel = LayoutCell {
                         table_id: tid,
                         row: r_idx as u16,
@@ -1709,16 +1939,38 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
     lines.sort_by_key(|l| (l.para, l.start, l.page));
     let pages = page + 1;
     let page_size = if draft { Vec2::new(page_size.x, (y + content_offset.y * 2.0).max(page_size.y)) } else { page_size };
-    PageLayout { lines, cells, pages, ppi, page_size, content_offset, content_size, draft }
+    PageLayout { lines, cells, images, pages, ppi, page_size, content_offset, content_size, draft, two_page: false }
 }
 
 impl PageLayout {
+    /// Returns true if two-page book spread fits cleanly inside `canvas_w`.
+    #[inline]
+    pub fn uses_two_page(&self, canvas_w: f32) -> bool {
+        self.two_page && !self.draft && self.pages >= 2 && canvas_w >= self.page_size.x * 2.0 + PAGE_GAP * 3.0
+    }
+
     /// Top-left of page `k` relative to the document canvas origin.
     pub fn page_origin(&self, k: usize, canvas_w: f32) -> Pos2 {
+        if self.uses_two_page(canvas_w) {
+            let row = k / 2;
+            let col = k % 2;
+            let spread_w = self.page_size.x * 2.0 + PAGE_GAP;
+            let base_x = ((canvas_w - spread_w) * 0.5).max(PAGE_GAP);
+            let x = base_x + col as f32 * (self.page_size.x + PAGE_GAP);
+            let y = PAGE_GAP + row as f32 * (self.page_size.y + PAGE_GAP);
+            return Pos2::new(x, y);
+        }
         let x = ((canvas_w - self.page_size.x) / 2.0).max(PAGE_GAP);
         Pos2::new(x, PAGE_GAP + k as f32 * (self.page_size.y + PAGE_GAP))
     }
+
     pub fn canvas_size(&self, min_w: f32) -> Vec2 {
+        if self.uses_two_page(min_w) {
+            let rows = self.pages.div_ceil(2);
+            let w = (self.page_size.x * 2.0 + 3.0 * PAGE_GAP).max(min_w);
+            let h = PAGE_GAP + rows as f32 * (self.page_size.y + PAGE_GAP);
+            return Vec2::new(w, h);
+        }
         Vec2::new((self.page_size.x + 2.0 * PAGE_GAP).max(min_w), PAGE_GAP + self.pages as f32 * (self.page_size.y + PAGE_GAP))
     }
     pub fn line_origin(&self, line: &Line, canvas_min: Pos2, canvas_w: f32) -> Pos2 {
@@ -1803,7 +2055,7 @@ pub fn measure_column_autofit_width_in(
                 let pad_x = cell.pad_left_in + cell.pad_right_in + 0.08;
                 for (pi, p) in doc.paras.iter().enumerate() {
                     if p.fmt.table_id == table_id && p.fmt.table_row as usize == r_idx && p.fmt.table_col as usize == c_idx {
-                        let lines = shape_para_lines(fonts, doc, book, pi, 0.0, 10_000.0, ppi, false);
+                        let lines = shape_para_lines(fonts, doc, book, pi, 0.0, 10_000.0, ppi, false, false);
                         for l in lines {
                             let w_pts =
                                 l.xs.last()
@@ -1847,7 +2099,7 @@ pub fn measure_row_autofit_height_pt(
             for (pi, p) in doc.paras.iter().enumerate() {
                 if p.fmt.table_id == table_id && p.fmt.table_row as usize == row && p.fmt.table_col as usize == c_idx {
                     local_y += p.fmt.space_before * pt;
-                    let p_lines = shape_para_lines(fonts, doc, book, pi, 0.0, inner_avail, ppi, spec.wrap_text);
+                    let p_lines = shape_para_lines(fonts, doc, book, pi, 0.0, inner_avail, ppi, spec.wrap_text, false);
                     for l in p_lines {
                         local_y += l.height;
                     }
@@ -1920,5 +2172,37 @@ mod tests {
         assert_eq!(cursor, doc_smart.paras[0].len());
         // Smart justification with shrinking should produce equal or fewer lines than greedy
         assert!(lay_smart.lines.len() <= lay_greedy.lines.len());
+    }
+
+    #[test]
+    fn two_page_spread_pairs_pages_and_falls_back_when_narrow() {
+        let lay = PageLayout {
+            lines: Vec::new(),
+            cells: Vec::new(),
+            images: Vec::new(),
+            pages: 4,
+            ppi: BASE_PPI,
+            page_size: Vec2::new(400.0, 520.0),
+            content_offset: Vec2::new(40.0, 40.0),
+            content_size: Vec2::new(320.0, 440.0),
+            draft: false,
+            two_page: true,
+        };
+        // Wide viewport: pages 0 & 1 share the same row, page 1 is to the right of page 0
+        let wide_w = 1000.0;
+        let p0 = lay.page_origin(0, wide_w);
+        let p1 = lay.page_origin(1, wide_w);
+        let p2 = lay.page_origin(2, wide_w);
+        assert_eq!(p0.y, p1.y);
+        assert!(p1.x > p0.x + lay.page_size.x);
+        assert!(p2.y > p0.y + lay.page_size.y);
+        assert_eq!(p2.x, p0.x);
+
+        // Narrow viewport: automatically falls back to single-column stacking
+        let narrow_w = 600.0;
+        let np0 = lay.page_origin(0, narrow_w);
+        let np1 = lay.page_origin(1, narrow_w);
+        assert_eq!(np0.x, np1.x);
+        assert!(np1.y > np0.y + lay.page_size.y);
     }
 }

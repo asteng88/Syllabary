@@ -3499,6 +3499,9 @@ pub fn read(data: &[u8]) -> Result<Document, String> {
                         caption: draw_caption.clone(),
                         png_b64: base64_encode(&bytes),
                         seamless: draw_seamless,
+                        anchor: ImageAnchor::Block,
+                        valign: 0,
+                        gap_pt: 12.0,
                     });
                     // An image is its own block: split text before it into a separate paragraph.
                     if !p.text.is_empty() || p.fmt.image_id > 0 {

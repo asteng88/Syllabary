@@ -240,6 +240,9 @@ pub struct CharStyle {
     /// Extra space between characters, in points (Word "Character Spacing", CSS letter-spacing).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub spacing_pt: f32,
+    /// 0 = normal text; >= 1 = unique Smart Chip instance ID (keeps chips editable even with transparent background).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub chip_id: u32,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -247,6 +250,10 @@ fn is_zero_u8(v: &u8) -> bool {
 }
 
 fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -291,6 +298,7 @@ impl Default for CharStyle {
             link: 0,
             caps: 0,
             spacing_pt: 0.0,
+            chip_id: 0,
         }
     }
 }
@@ -1241,6 +1249,24 @@ pub struct ParaFmt {
     /// Maximum subtle letter-spacing (tracking) adjustment percentage (0..=10, default 3%).
     #[serde(default = "default_letter_space_max", skip_serializing_if = "is_default_letter_space_max")]
     pub letter_space_max: i8,
+    /// GitHub-style Callout/Admonition kind: 0=None, 1=Note, 2=Tip, 3=Important, 4=Warning, 5=Caution.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub callout: u8,
+    /// Syntax highlighting language ID for code blocks (`crate::syntax::CodeLang as u8`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub code_lang: u8,
+}
+
+/// Returns `(gfm_tag, display_label, accent_rgb, tint_bg_rgb)` for callout kinds `1..=5`.
+pub fn callout_meta(kind: u8) -> Option<(&'static str, &'static str, [u8; 3], [u8; 3])> {
+    match kind {
+        1 => Some(("NOTE", "NOTE", [9, 105, 218], [239, 246, 255])),
+        2 => Some(("TIP", "TIP", [26, 127, 55], [240, 253, 244])),
+        3 => Some(("IMPORTANT", "IMPORTANT", [130, 80, 223], [245, 243, 255])),
+        4 => Some(("WARNING", "WARNING", [154, 103, 0], [254, 252, 232])),
+        5 => Some(("CAUTION", "CAUTION", [207, 34, 46], [254, 242, 242])),
+        _ => None,
+    }
 }
 
 fn default_word_space_min() -> u16 {
@@ -1327,6 +1353,8 @@ impl Default for ParaFmt {
             word_space_min: 80,
             word_space_max: 133,
             letter_space_max: 3,
+            callout: 0,
+            code_lang: 0,
         }
     }
 }
@@ -1510,6 +1538,57 @@ pub struct CitationEntry {
     pub source: String,
 }
 
+/// How an embedded image is positioned and anchored relative to its owning paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImageAnchor {
+    /// Standalone figure on its own line (classic block layout).
+    #[default]
+    Block,
+    /// Welded to the left of its paragraph; text, bullets, and numbers flow cleanly beside it on the right.
+    JoinLeft,
+    /// Welded to the right of its paragraph; text, bullets, and numbers flow cleanly beside it on the left.
+    JoinRight,
+    /// Inline on the same line alongside a single line or short point (image left, vertically centered).
+    Inline,
+}
+
+impl ImageAnchor {
+    pub fn is_joined(self) -> bool {
+        !matches!(self, Self::Block)
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Block => 0,
+            Self::JoinLeft => 1,
+            Self::JoinRight => 2,
+            Self::Inline => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::JoinLeft,
+            2 => Self::JoinRight,
+            3 => Self::Inline,
+            _ => Self::Block,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::JoinLeft => "Join Left",
+            Self::JoinRight => "Join Right",
+            Self::Inline => "Inline",
+        }
+    }
+}
+
+fn default_img_gap_pt() -> f32 {
+    12.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocImage {
     pub id: u64,
@@ -1522,6 +1601,14 @@ pub struct DocImage {
     pub png_b64: String,
     #[serde(default)]
     pub seamless: bool,
+    #[serde(default)]
+    pub anchor: ImageAnchor,
+    /// Vertical alignment of text vs image when joined (`0` = Top, `1` = Middle, `2` = Bottom).
+    #[serde(default)]
+    pub valign: u8,
+    /// Horizontal gutter between the image and its joined text in points.
+    #[serde(default = "default_img_gap_pt")]
+    pub gap_pt: f32,
 }
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1613,6 +1700,9 @@ impl DocImage {
             caption: String::new(),
             png_b64,
             seamless: false,
+            anchor: ImageAnchor::Block,
+            valign: 0,
+            gap_pt: default_img_gap_pt(),
         })
     }
 
@@ -1641,6 +1731,9 @@ impl DocImage {
             caption: String::new(),
             png_b64: base64_encode(&png_bytes),
             seamless,
+            anchor: ImageAnchor::Block,
+            valign: 0,
+            gap_pt: default_img_gap_pt(),
         })
     }
 
@@ -1879,6 +1972,133 @@ impl Document {
 
     pub fn next_image_id(&self) -> u64 {
         self.images.iter().map(|i| i.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn next_chip_id(&self) -> u32 {
+        let max_id = self
+            .paras
+            .iter()
+            .flat_map(|p| p.styles.iter())
+            .map(|s| s.chip_id)
+            .max()
+            .unwrap_or(0);
+        max_id.saturating_add(1).max(1)
+    }
+
+    /// Finds the paragraph index that currently owns `img_id`.
+    pub fn image_owner_para(&self, img_id: u64) -> Option<usize> {
+        self.paras.iter().position(|p| p.fmt.image_id == img_id)
+    }
+
+    /// Atomically moves and anchors `img_id` onto `target_para` with placement `anchor`.
+    /// If the previous owner was an empty standalone image paragraph, removes that empty shell
+    /// and returns the updated paragraph index of `target_para`.
+    pub fn reanchor_image(&mut self, img_id: u64, mut target_para: usize, anchor: ImageAnchor) -> Option<usize> {
+        if target_para >= self.paras.len() {
+            return None;
+        }
+        // Don't overwrite a different image already attached to target_para
+        if self.paras[target_para].fmt.image_id != 0 && self.paras[target_para].fmt.image_id != img_id {
+            return None;
+        }
+        let old_para = self.image_owner_para(img_id);
+        if let Some(op) = old_para {
+            if op != target_para {
+                self.paras[op].fmt.image_id = 0;
+                // Clean up empty standalone image shell paragraph so no blank gap is left behind
+                if self.paras[op].text.is_empty() && !self.paras[op].fmt.hr && self.paras[op].fmt.table_id == 0 && self.paras.len() > 1 {
+                    self.paras.remove(op);
+                    if op < target_para {
+                        target_para -= 1;
+                    }
+                }
+            }
+        }
+        self.paras[target_para].fmt.image_id = img_id;
+        let max_w_in = (self.page.width - self.page.margin_left - self.page.margin_right).max(2.0);
+        let para_len = self.paras[target_para].text.len();
+        if let Some(img) = self.image_mut(img_id) {
+            img.anchor = anchor;
+            if anchor.is_joined() {
+                // Ensure text always has generous room beside the joined picture
+                let cap_w = (max_w_in * 0.48).clamp(1.2, 3.2);
+                if img.width_in > max_w_in * 0.62 {
+                    let aspect = img.aspect_ratio().max(0.1);
+                    img.width_in = cap_w;
+                    img.height_in = (cap_w / aspect).clamp(0.35, 8.0);
+                }
+                if anchor == ImageAnchor::Inline || para_len < 90 {
+                    img.valign = 1; // vertically centered with single line / short point
+                }
+            }
+        }
+        Some(target_para)
+    }
+
+    /// Detaches a joined image from its text paragraph into its own standalone `Block` paragraph
+    /// immediately below the text paragraph, preserving all text intact.
+    pub fn detach_image_to_block(&mut self, img_id: u64) -> Option<usize> {
+        let owner = self.image_owner_para(img_id)?;
+        if let Some(img) = self.image_mut(img_id) {
+            img.anchor = ImageAnchor::Block;
+        }
+        if self.paras[owner].text.is_empty() {
+            return Some(owner);
+        }
+        self.paras[owner].fmt.image_id = 0;
+        let mut np = Para::new(
+            CharStyle::default(),
+            ParaFmt {
+                image_id: img_id,
+                align: Align::Center,
+                ..ParaFmt::default()
+            },
+        );
+        np.fmt.table_id = self.paras[owner].fmt.table_id;
+        np.fmt.table_row = self.paras[owner].fmt.table_row;
+        np.fmt.table_col = self.paras[owner].fmt.table_col;
+        let new_idx = owner + 1;
+        self.paras.insert(new_idx, np);
+        Some(new_idx)
+    }
+
+    /// Copies `width_in` and `height_in` from `src_id` to `dst_id` so both pictures have identical
+    /// dimensions (or matches width while preserving `dst_id`'s aspect ratio when `keep_aspect` is true).
+    pub fn copy_image_size(&mut self, dst_id: u64, src_id: u64, keep_aspect: bool) -> Option<(f32, f32)> {
+        if dst_id == src_id {
+            return None;
+        }
+        let (src_w, src_h) = self.image(src_id).map(|im| (im.width_in, im.height_in))?;
+        let dst = self.image_mut(dst_id)?;
+        dst.width_in = src_w;
+        dst.height_in = if keep_aspect {
+            let aspect = dst.aspect_ratio().max(0.05);
+            (src_w / aspect).clamp(0.2, 20.0)
+        } else {
+            src_h
+        };
+        Some((dst.width_in, dst.height_in))
+    }
+
+    /// Welds a standalone `Block` image onto the closest adjacent text paragraph (preferring the
+    /// paragraph right below, else right above).
+    pub fn join_image_to_neighbor(&mut self, img_id: u64, anchor: ImageAnchor) -> Option<usize> {
+        let owner = self.image_owner_para(img_id)?;
+        if !self.paras[owner].text.is_empty() {
+            return self.reanchor_image(img_id, owner, anchor);
+        }
+        let cand_below = (owner + 1 < self.paras.len()
+            && !self.paras[owner + 1].text.is_empty()
+            && self.paras[owner + 1].fmt.image_id == 0
+            && self.paras[owner + 1].fmt.table_id == self.paras[owner].fmt.table_id)
+            .then_some(owner + 1);
+        let cand_above = (owner > 0
+            && !self.paras[owner - 1].text.is_empty()
+            && self.paras[owner - 1].fmt.image_id == 0
+            && self.paras[owner - 1].fmt.table_id == self.paras[owner].fmt.table_id)
+            .then_some(owner - 1);
+        let target = cand_below.or(cand_above)?;
+        self.reanchor_image(img_id, target, anchor)
     }
 
     pub fn table(&self, id: u32) -> Option<&DocTable> {
@@ -2793,6 +3013,7 @@ impl Document {
         let pos = self.clamp(pos);
         let mut style = self.paras[pos.p].style_at(pos.c);
         style.link = 0;
+        style.chip_id = 0;
         let para = &mut self.paras[pos.p];
         let tail_text: Vec<char> = para.text.split_off(pos.c);
         let tail_styles: Vec<CharStyle> = para.styles.split_off(pos.c);
@@ -2801,9 +3022,18 @@ impl Document {
         fmt.hr = false;
         fmt.checked = false;
         fmt.image_id = 0;
-        // A heading followed by Enter continues with Default Text, like most modern editors.
+        // A heading, quote, callout, code block, or shaded/bordered block followed by Enter
+        // switches back to clean Default Text so the user can type normally (or invoke `/` again).
         let styles = named_styles();
-        if tail_text.is_empty() && matches!(styles.get(fmt.style).map(|s| s.name), Some("Title" | "Subtitle" | "Heading 1" | "Heading 2" | "Heading 3")) {
+        let is_special_block = fmt.callout > 0
+            || fmt.code_lang > 0
+            || fmt.shading.is_some()
+            || !fmt.pborders.is_empty()
+            || matches!(
+                styles.get(fmt.style).map(|s| s.name),
+                Some("Title" | "Subtitle" | "Heading 1" | "Heading 2" | "Heading 3" | "Quote" | "Code")
+            );
+        if tail_text.is_empty() && is_special_block {
             fmt = ParaFmt {
                 table_id: fmt.table_id,
                 table_row: fmt.table_row,
@@ -3092,6 +3322,76 @@ impl Document {
             parts.push(self.footer.clone());
         }
         parts.join("\n")
+    }
+
+    /// Returns heading level (`0` = Title, `1..=3` = Heading 1..3), or `None` for body paragraphs.
+    pub fn heading_level(style: usize) -> Option<u8> {
+        match style {
+            2 => Some(0),
+            4 => Some(1),
+            5 => Some(2),
+            6 => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Returns the paragraph range `[heading_para..end)` belonging to the section headed by `heading_para`.
+    pub fn section_range(&self, heading_para: usize) -> std::ops::Range<usize> {
+        if heading_para >= self.paras.len() {
+            return heading_para..heading_para;
+        }
+        let Some(lvl) = Self::heading_level(self.paras[heading_para].fmt.style) else {
+            return heading_para..(heading_para + 1);
+        };
+        let mut end = heading_para + 1;
+        while end < self.paras.len() {
+            if let Some(nl) = Self::heading_level(self.paras[end].fmt.style) {
+                if nl <= lvl {
+                    break;
+                }
+            }
+            end += 1;
+        }
+        heading_para..end
+    }
+
+    /// Moves the entire section headed by `heading_para` before the previous sibling (`move_up = true`)
+    /// or after the next sibling (`move_up = false`). Returns the new heading paragraph index.
+    pub fn move_section(&mut self, heading_para: usize, move_up: bool) -> Option<usize> {
+        let lvl = Self::heading_level(self.paras.get(heading_para)?.fmt.style)?;
+        let range = self.section_range(heading_para);
+        if move_up {
+            // Find the start of the previous section at level <= lvl
+            let mut prev_start = None;
+            let mut k = heading_para;
+            while k > 0 {
+                k -= 1;
+                if let Some(kl) = Self::heading_level(self.paras[k].fmt.style) {
+                    if kl <= lvl {
+                        prev_start = Some(k);
+                        break;
+                    }
+                }
+            }
+            let target = prev_start?;
+            let moved: Vec<Para> = self.paras.drain(range).collect();
+            for (offset, p) in moved.into_iter().enumerate() {
+                self.paras.insert(target + offset, p);
+            }
+            Some(target)
+        } else {
+            let next_start = range.end;
+            if next_start >= self.paras.len() {
+                return None;
+            }
+            let next_range = self.section_range(next_start);
+            let moved: Vec<Para> = self.paras.drain(range.clone()).collect();
+            let insert_at = next_range.end - (range.end - range.start);
+            for (offset, p) in moved.into_iter().enumerate() {
+                self.paras.insert(insert_at + offset, p);
+            }
+            Some(insert_at)
+        }
     }
 
     /// (characters, words) — the counts behind "The document contains %ld characters and %ld words."
@@ -4819,5 +5119,76 @@ mod tests {
         let auto_h = crate::layout::measure_row_autofit_height_pt(&ctx, &doc, &book, tid, 0).expect("autofit height");
         doc.table_resize_row(tid, 0, auto_h);
         assert!(auto_h < 30.0, "Expected autofit row height ({auto_h:.1} pt) to shrink from 50pt down to tight 1-line height");
+    }
+
+    #[test]
+    fn outline_section_range_and_move_section() {
+        let mut doc = Document::default();
+        doc.paras.clear();
+        let mk = |txt: &str, style: usize| {
+            let mut p = Para::new(CharStyle::default(), ParaFmt { style, ..ParaFmt::default() });
+            for c in txt.chars() {
+                p.text.push(c);
+                p.styles.push(CharStyle::default());
+            }
+            p
+        };
+        doc.paras.push(mk("Alpha", 4));      // 0: H1
+        doc.paras.push(mk("Alpha body", 0)); // 1
+        doc.paras.push(mk("Beta", 4));       // 2: H1
+        doc.paras.push(mk("Beta body", 0));  // 3
+        assert_eq!(doc.section_range(0), 0..2);
+        assert_eq!(doc.section_range(2), 2..4);
+
+        let moved_idx = doc.move_section(2, true).expect("move Beta up");
+        assert_eq!(moved_idx, 0);
+        assert_eq!(doc.paras[0].string(), "Beta");
+        assert_eq!(doc.paras[1].string(), "Beta body");
+        assert_eq!(doc.paras[2].string(), "Alpha");
+        assert_eq!(doc.paras[3].string(), "Alpha body");
+
+        let moved_back = doc.move_section(0, false).expect("move Beta down");
+        assert_eq!(moved_back, 2);
+        assert_eq!(doc.paras[0].string(), "Alpha");
+        assert_eq!(doc.paras[2].string(), "Beta");
+    }
+
+    #[test]
+    fn copy_image_size_matches_exact_dimensions_and_optional_aspect() {
+        let mut doc = Document::default();
+        doc.images.push(DocImage {
+            id: 1,
+            name: "first.png".into(),
+            natural_size: [400, 200],
+            width_in: 3.25,
+            height_in: 1.80,
+            caption: "Figure 1".into(),
+            png_b64: String::new(),
+            seamless: false,
+            anchor: ImageAnchor::Block,
+            valign: 0,
+            gap_pt: 12.0,
+        });
+        doc.images.push(DocImage {
+            id: 2,
+            name: "second.png".into(),
+            natural_size: [200, 200],
+            width_in: 1.50,
+            height_in: 1.50,
+            caption: String::new(),
+            png_b64: String::new(),
+            seamless: false,
+            anchor: ImageAnchor::Block,
+            valign: 0,
+            gap_pt: 12.0,
+        });
+
+        // Exact identical dimensions
+        let (w, h) = doc.copy_image_size(2, 1, false).expect("copy exact size");
+        assert!((w - 3.25).abs() < 1e-4 && (h - 1.80).abs() < 1e-4);
+
+        // Match width while keeping dst's 1:1 natural aspect ratio
+        let (w2, h2) = doc.copy_image_size(2, 1, true).expect("copy width keep aspect");
+        assert!((w2 - 3.25).abs() < 1e-4 && (h2 - 3.25).abs() < 1e-4);
     }
 }

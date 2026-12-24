@@ -249,11 +249,37 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          ver = os.environ["APP_VERSION"].strip()
+          changelog = Path("CHANGELOG.md")
+          out = Path("release-notes.md")
+          notes = ""
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              m = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+              if m:
+                  notes = m.group(1).strip()
+                  notes = re.sub(r"\n---\s*$", "", notes).strip()
+          out.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for v{ver}.")
+          PY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.check-version.outputs.tag }}
           name: Syllabary ${{ needs.check-version.outputs.tag }}
+          body_path: release-notes.md
           generate_release_notes: true
           make_latest: true
           files: release-assets/*

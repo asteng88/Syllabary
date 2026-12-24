@@ -220,7 +220,10 @@ pub fn to_markdown(doc: &Document) -> String {
                 && p.styles.iter().all(|s| is_code_font(s.font))
                 && p.fmt.shading.is_some())
         {
-            out.push_str("```\n");
+            let fence = crate::syntax::CodeLang::from_id(p.fmt.code_lang).fence_name();
+            out.push_str("```");
+            out.push_str(fence);
+            out.push('\n');
             while pi < doc.paras.len() {
                 let q = &doc.paras[pi];
                 let qn = styles.get(q.fmt.style).map_or("", |s| s.name);
@@ -237,6 +240,23 @@ pub fn to_markdown(doc: &Document) -> String {
                 pi += 1;
             }
             out.push_str("```\n\n");
+            continue;
+        }
+        // GitHub-style Callout / Admonition blocks (`> [!NOTE]` .. `> [!CAUTION]`)
+        if let Some((tag, _, _, _)) = callout_meta(p.fmt.callout) {
+            let prev_same = pi > 0 && doc.paras[pi - 1].fmt.callout == p.fmt.callout;
+            if !prev_same {
+                out.push_str(&format!("> [!{tag}]\n"));
+            }
+            let body = inline_md(doc, p, false, false).replace("  \n", "  \n> ");
+            out.push_str("> ");
+            out.push_str(&body);
+            out.push('\n');
+            let next_same = doc.paras.get(pi + 1).is_some_and(|np| np.fmt.callout == p.fmt.callout);
+            if !next_same {
+                out.push('\n');
+            }
+            pi += 1;
             continue;
         }
         let (style_bold, style_italic) = styles
@@ -389,7 +409,7 @@ fn push_styled_str(target_text: &mut Vec<char>, target_styles: &mut Vec<CharStyl
     }
 }
 
-fn push_code_block(doc: &mut Document, code: &str, extra_left_in: f32) {
+fn push_code_block(doc: &mut Document, code: &str, extra_left_in: f32, code_lang: u8) {
     let st = CharStyle {
         font: code_font(),
         size: 8.8,
@@ -433,6 +453,7 @@ fn push_code_block(doc: &mut Document, code: &str, extra_left_in: f32) {
                 space_before: if k == 0 { 4.0 } else { 0.0 },
                 space_after: if k + 1 == n { MD_GAP } else { 0.0 },
                 keep_lines: true,
+                code_lang,
                 ..ParaFmt::default()
             },
         );
@@ -534,6 +555,9 @@ fn add_image(
         caption: String::new(),
         png_b64: b64,
         seamless: false,
+        anchor: ImageAnchor::Block,
+        valign: 0,
+        gap_pt: 12.0,
     });
     Some(id)
 }
@@ -666,7 +690,6 @@ fn flush_table(doc: &mut Document, tb: TableBuilder) {
 /// Parses CommonMark + GitHub Flavored Markdown (tables, strikethrough, task lists,
 /// footnotes, superscript/subscript, reference links, nested lists/blockquotes, and
 /// inline HTML tags `<mark>`, `<u>`, `<sup>`, `<sub>`, `<br>`) into a `Document`.
-#[cfg(test)]
 pub fn from_markdown(src: &str) -> Document {
     from_markdown_with_base(src, None)
 }
@@ -697,15 +720,18 @@ pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) ->
     opts.insert(Options::ENABLE_FOOTNOTES);
     opts.insert(Options::ENABLE_SUPERSCRIPT);
     opts.insert(Options::ENABLE_SUBSCRIPT);
+    opts.insert(Options::ENABLE_GFM);
 
     let parser = Parser::new_ext(src, opts);
 
     let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth: usize = 0;
+    let mut callout_stack: Vec<u8> = Vec::new();
     let mut style_stack: Vec<CharStyle> = vec![base];
     let mut para_pushed_style: Vec<bool> = Vec::new();
     let mut cur_para: Option<Para> = None;
     let mut in_code_block = false;
+    let mut cur_code_lang: u8 = 0;
     let mut code_buf = String::new();
     let mut table: Option<TableBuilder> = None;
     let mut pending_image: Option<(String, String)> = None;
@@ -757,11 +783,25 @@ pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) ->
                     } else {
                         flush_para(&mut doc, &mut cur_para);
                         let (fmt, chr) = if quote_depth > 0 {
+                            let ck = callout_stack.last().copied().unwrap_or(0);
+                            let (bg, left_bdr) = if let Some((_, _, acc, tint)) = callout_meta(ck) {
+                                (
+                                    tint,
+                                    CellBorders {
+                                        left: Some(BorderSpec { width_pt: 3.0, color: acc }),
+                                        ..CellBorders::default()
+                                    },
+                                )
+                            } else {
+                                (QUOTE_BG, CellBorders::default())
+                            };
                             (
                                 ParaFmt {
                                     style: 7,
                                     left_in: (quote_depth as f32) * 0.22,
-                                    shading: Some(QUOTE_BG),
+                                    shading: Some(bg),
+                                    pborders: left_bdr,
+                                    callout: ck,
                                     space_before: 4.0,
                                     space_after: MD_GAP,
                                     line_spacing: MD_LINE_SPACING,
@@ -801,13 +841,28 @@ pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) ->
                     cur_para = Some(Para::new(chr, fmt));
                     style_stack.push(chr);
                 }
-                Tag::BlockQuote(_) => {
+                Tag::BlockQuote(kind_opt) => {
                     flush_para(&mut doc, &mut cur_para);
                     quote_depth += 1;
+                    let ck = match kind_opt {
+                        Some(pulldown_cmark::BlockQuoteKind::Note) => 1,
+                        Some(pulldown_cmark::BlockQuoteKind::Tip) => 2,
+                        Some(pulldown_cmark::BlockQuoteKind::Important) => 3,
+                        Some(pulldown_cmark::BlockQuoteKind::Warning) => 4,
+                        Some(pulldown_cmark::BlockQuoteKind::Caution) => 5,
+                        None => 0,
+                    };
+                    callout_stack.push(ck);
                 }
-                Tag::CodeBlock(_) => {
+                Tag::CodeBlock(kind) => {
                     flush_para(&mut doc, &mut cur_para);
                     in_code_block = true;
+                    cur_code_lang = match kind {
+                        pulldown_cmark::CodeBlockKind::Fenced(info) => {
+                            crate::syntax::CodeLang::from_fence(&info) as u8
+                        }
+                        pulldown_cmark::CodeBlockKind::Indented => 0,
+                    };
                     code_buf.clear();
                 }
                 Tag::List(start_opt) => {
@@ -970,11 +1025,13 @@ pub fn from_markdown_with_base(src: &str, base_dir: Option<&std::path::Path>) ->
                 TagEnd::BlockQuote(_) => {
                     flush_para(&mut doc, &mut cur_para);
                     quote_depth = quote_depth.saturating_sub(1);
+                    callout_stack.pop();
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
                     let extra_left = (quote_depth as f32) * 0.22 + (list_stack.len() as f32) * 0.35;
-                    push_code_block(&mut doc, &code_buf, extra_left);
+                    push_code_block(&mut doc, &code_buf, extra_left, cur_code_lang);
+                    cur_code_lang = 0;
                     code_buf.clear();
                 }
                 TagEnd::List(_) => {
@@ -1323,5 +1380,20 @@ mod tests {
         assert_eq!(cols.len(), 2);
         assert!(cols[1] > cols[0] * 1.4, "expected Action column wider than Shortcut: {cols:?}");
         assert!(d.tables[0].rows[0].cant_split);
+    }
+
+    #[test]
+    fn markdown_callouts_and_fenced_code_lang_roundtrip() {
+        let src = "> [!WARNING]\n> Watch out for edge cases.\n\n```rust\nfn main() { let x = 42; }\n```\n";
+        let d = from_markdown(src);
+        let warn = d.paras.iter().find(|p| p.string().contains("Watch out")).expect("warning para");
+        assert_eq!(warn.fmt.callout, 4);
+        assert!(warn.fmt.pborders.left.is_some());
+        let code = d.paras.iter().find(|p| p.string().contains("fn main")).expect("code para");
+        assert_eq!(code.fmt.code_lang, crate::syntax::CodeLang::Rust as u8);
+
+        let md = to_markdown(&d);
+        assert!(md.contains("> [!WARNING]"), "expected GFM callout tag in:\n{md}");
+        assert!(md.contains("```rust"), "expected fenced rust lang in:\n{md}");
     }
 }

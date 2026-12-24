@@ -1,20 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analytics;
 mod app;
 mod chrome;
 mod deps;
 mod dialogs;
+mod diff;
 mod doc;
 mod doc_legacy;
 mod docx;
 mod odt;
 mod pdf;
+mod pdf_annot;
 mod pdf_import;
 mod print;
 mod rtf;
+mod smart_chip;
 mod spell;
 mod splash;
+mod syntax;
 mod table_math;
+mod templates;
 mod editor;
 mod file_assoc;
 mod fonts;
@@ -26,6 +32,7 @@ mod layout;
 mod scrollbar;
 mod theme;
 mod updater;
+mod writing_tools;
 
 use eframe::egui;
 use std::path::PathBuf;
