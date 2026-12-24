@@ -646,10 +646,12 @@ pub fn show_settings_window(app: &mut crate::app::App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(720.0)
-        .default_height(620.0)
+        .default_width(740.0)
+        .default_height(640.0)
+        .min_size([680.0, 540.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            ui.set_min_size(egui::vec2(660.0, 510.0));
             egui::ScrollArea::vertical()
                 .id_salt("settings-dep-window-scroll")
                 .show(ui, |ui| {
@@ -716,7 +718,7 @@ pub fn show_settings_window(app: &mut crate::app::App, ctx: &egui::Context) {
                             ui.label(RichText::new("Justification mode:").size(12.5).color(palette.fg))
                                 .on_hover_text("Full = classic line-by-line justification. Smart = Knuth-Plass Paragraph Composer with word-space shrinking & subtle letter-spacing balance.");
                             let mut just_sel = if cfg.smart_justify { 1 } else { 0 };
-                            if modernrust::segmented_pill(
+                            if crate::templates::wide_segmented_pill(
                                 ui,
                                 &palette,
                                 "dep_win_justify_mode",

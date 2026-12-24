@@ -58,6 +58,7 @@ struct LayoutKey {
     rev: u64,
     zoom: f32,
     draft: bool,
+    two_page: bool,
     ppp: f32,
     fonts_rev: u64,
 }
@@ -105,9 +106,24 @@ impl PdfBlockDrag {
     }
 }
 
+/// A single search match inside an Exact PDF's extracted text blocks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfSearchMatch {
+    pub page: usize,
+    pub block_id: u64,
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub w_pt: f32,
+    pub h_pt: f32,
+}
+
 /// Pixel-accurate PDF page viewer & in-place text editor backed by `hayro` and `krilla`.
 pub struct PdfExactView {
     pub bytes: std::sync::Arc<Vec<u8>>,
+    pub extra_sources: Vec<std::sync::Arc<Vec<u8>>>,
+    pub page_order: Vec<crate::pdf::PdfPageRef>,
+    pub selected_pages: std::collections::BTreeSet<usize>,
+    pub pages_modified: bool,
     pub page_dims_pt: Vec<(f32, f32)>,
     pub mode: PdfMode,
     pub blocks: Vec<crate::pdf_import::PdfTextBlock>,
@@ -118,7 +134,18 @@ pub struct PdfExactView {
     next_block_id: u64,
     pub editing_checkpointed: Option<u64>,
     drag: PdfBlockDrag,
-    textures: std::collections::HashMap<(usize, u32), egui::TextureHandle>,
+    pub read_selected_blocks: Vec<u64>,
+    read_drag_start: Option<(usize, Pos2)>,
+    read_drag_cur: Option<Pos2>,
+    pub annotations: Vec<crate::pdf_annot::PdfAnnotation>,
+    pub annot_tool: crate::pdf_annot::PdfAnnotTool,
+    pub active_signature: Option<crate::pdf_annot::SavedSignature>,
+    pub selected_annot: Option<u64>,
+    next_annot_id: u64,
+    annot_drag_start: Option<(usize, Pos2)>,
+    annot_drag_cur: Option<Pos2>,
+    textures: std::collections::HashMap<(usize, usize, u16, u32, crate::pdf::PdfReadFilter), egui::TextureHandle>,
+    thumb_textures: std::collections::HashMap<(usize, usize, u16, crate::pdf::PdfReadFilter), egui::TextureHandle>,
 }
 
 impl PdfExactView {
@@ -127,7 +154,252 @@ impl PdfExactView {
     }
 
     pub fn has_edits(&self) -> bool {
-        self.blocks.iter().any(|b| b.modified || b.deleted || b.is_added)
+        self.pages_modified
+            || !self.annotations.is_empty()
+            || self.blocks.iter().any(|b| b.modified || b.deleted || b.is_added)
+    }
+
+    /// Returns all backing PDF byte buffers (index 0 = primary, 1+ = merged PDFs).
+    pub fn sources(&self) -> Vec<std::sync::Arc<Vec<u8>>> {
+        let mut out = Vec::with_capacity(1 + self.extra_sources.len());
+        out.push(self.bytes.clone());
+        out.extend(self.extra_sources.iter().cloned());
+        out
+    }
+
+    fn sync_page_dims(&mut self) {
+        self.page_dims_pt = self.page_order.iter().map(|p| p.display_dims()).collect();
+    }
+
+    /// Moves a page from `from` to `to` in `page_order`, remapping text block page indices.
+    pub fn move_page(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.page_order.len() || to >= self.page_order.len() {
+            return false;
+        }
+        let item = self.page_order.remove(from);
+        self.page_order.insert(to, item);
+        for b in &mut self.blocks {
+            if b.page == from {
+                b.page = to;
+            } else if from < to && b.page > from && b.page <= to {
+                b.page -= 1;
+            } else if to < from && b.page >= to && b.page < from {
+                b.page += 1;
+            }
+        }
+        for a in &mut self.annotations {
+            let ap = a.page();
+            if ap == from {
+                a.set_page(to);
+            } else if from < to && ap > from && ap <= to {
+                a.set_page(ap - 1);
+            } else if to < from && ap >= to && ap < from {
+                a.set_page(ap + 1);
+            }
+        }
+        let mut new_sel = std::collections::BTreeSet::new();
+        for &s in &self.selected_pages {
+            let mapped = if s == from {
+                to
+            } else if from < to && s > from && s <= to {
+                s - 1
+            } else if to < from && s >= to && s < from {
+                s + 1
+            } else {
+                s
+            };
+            new_sel.insert(mapped);
+        }
+        self.selected_pages = new_sel;
+        self.pages_modified = true;
+        self.sync_page_dims();
+        true
+    }
+
+    /// Rotates display page `idx` clockwise by `delta_deg` (typically 90).
+    pub fn rotate_page(&mut self, idx: usize, delta_deg: u16) -> bool {
+        let Some(p) = self.page_order.get_mut(idx) else {
+            return false;
+        };
+        p.rotation_deg = (p.rotation_deg + delta_deg) % 360;
+        self.pages_modified = true;
+        self.sync_page_dims();
+        true
+    }
+
+    /// Deletes display page `idx` (refuses to delete the last remaining page).
+    pub fn delete_page(&mut self, idx: usize) -> bool {
+        if self.page_order.len() <= 1 || idx >= self.page_order.len() {
+            return false;
+        }
+        self.page_order.remove(idx);
+        self.blocks.retain(|b| b.page != idx);
+        for b in &mut self.blocks {
+            if b.page > idx {
+                b.page -= 1;
+            }
+        }
+        self.annotations.retain(|a| a.page() != idx);
+        for a in &mut self.annotations {
+            let ap = a.page();
+            if ap > idx {
+                a.set_page(ap - 1);
+            }
+        }
+        let mut new_sel = std::collections::BTreeSet::new();
+        for &s in &self.selected_pages {
+            if s < idx {
+                new_sel.insert(s);
+            } else if s > idx {
+                new_sel.insert(s - 1);
+            }
+        }
+        self.selected_pages = new_sel;
+        self.pages_modified = true;
+        self.sync_page_dims();
+        true
+    }
+
+    /// Appends all pages from another PDF into this Exact PDF view.
+    pub fn merge_pdf_bytes(&mut self, bytes: std::sync::Arc<Vec<u8>>) -> Result<usize, String> {
+        let dims = crate::pdf::hayro_pdf_info(bytes.clone())
+            .ok_or_else(|| "Couldn't read pages from the selected PDF.".to_string())?;
+        if dims.is_empty() {
+            return Err("Selected PDF has no pages.".into());
+        }
+        let source_idx = 1 + self.extra_sources.len();
+        let page_offset = self.page_order.len();
+        self.extra_sources.push(bytes.clone());
+        for (pi, &(w, h)) in dims.iter().enumerate() {
+            self.page_order.push(crate::pdf::PdfPageRef {
+                source_idx,
+                page_idx: pi,
+                rotation_deg: 0,
+                width_pt: w,
+                height_pt: h,
+            });
+        }
+        if let Ok(mut merged_blocks) = crate::pdf_import::extract_editable_blocks(&bytes) {
+            for b in &mut merged_blocks {
+                b.id = self.next_block_id;
+                self.next_block_id += 1;
+                b.page += page_offset;
+            }
+            self.blocks.extend(merged_blocks);
+        }
+        self.pages_modified = true;
+        self.sync_page_dims();
+        Ok(dims.len())
+    }
+
+    /// Lazily renders and caches a lightweight thumbnail texture for display page `display_idx`.
+    pub fn thumbnail_texture(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        display_idx: usize,
+        filter: crate::pdf::PdfReadFilter,
+    ) -> Option<egui::TextureId> {
+        let pref = self.page_order.get(display_idx)?.clone();
+        let key = (pref.source_idx, pref.page_idx, pref.rotation_deg, filter);
+        self.thumb_textures.retain(|&(_, _, _, flt), _| flt == filter);
+        let src_bytes = if pref.source_idx == 0 {
+            self.bytes.clone()
+        } else {
+            self.extra_sources.get(pref.source_idx - 1)?.clone()
+        };
+        let tex = self.thumb_textures.entry(key).or_insert_with(|| {
+            let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, 0.25)
+                .unwrap_or((1, 1, vec![255, 255, 255, 255]));
+            let turns = ((pref.rotation_deg / 90) % 4) as u8;
+            let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
+            crate::pdf::apply_pdf_read_filter(&mut frgba, filter);
+            let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
+            ctx.load_texture(
+                format!(
+                    "pdf_thumb_{}_{}_{}_{}_{}",
+                    tab_id,
+                    pref.source_idx,
+                    pref.page_idx,
+                    pref.rotation_deg,
+                    filter.id()
+                ),
+                img,
+                crisp_image_texture_options(),
+            )
+        });
+        Some(tex.id())
+    }
+
+    /// Finds all occurrences of `query` across non-deleted PDF text blocks in reading order.
+    pub fn search_blocks(&self, query: &str, case_sensitive: bool) -> Vec<PdfSearchMatch> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let needle = if case_sensitive {
+            q.to_string()
+        } else {
+            q.to_ascii_lowercase()
+        };
+        let needle_chars = needle.chars().count().max(1);
+        let mut sorted: Vec<&crate::pdf_import::PdfTextBlock> =
+            self.blocks.iter().filter(|b| !b.deleted && !b.text.is_empty()).collect();
+        sorted.sort_by(|a, b| {
+            a.page
+                .cmp(&b.page)
+                .then_with(|| a.y_pt.total_cmp(&b.y_pt))
+                .then_with(|| a.x_pt.total_cmp(&b.x_pt))
+        });
+        let mut out = Vec::new();
+        for b in sorted {
+            let hay = if case_sensitive {
+                b.text.clone()
+            } else {
+                b.text.to_ascii_lowercase()
+            };
+            let total_chars = hay.chars().count().max(1);
+            let mut search_from = 0usize;
+            while let Some(rel) = hay[search_from..].find(&needle) {
+                let byte_pos = search_from + rel;
+                let char_start = hay[..byte_pos].chars().count();
+                let frac_start = (char_start as f32 / total_chars as f32).clamp(0.0, 0.95);
+                let frac_len = (needle_chars as f32 / total_chars as f32).clamp(0.05, 1.0 - frac_start);
+                out.push(PdfSearchMatch {
+                    page: b.page,
+                    block_id: b.id,
+                    x_pt: b.x_pt + b.w_pt * frac_start,
+                    y_pt: b.y_pt,
+                    w_pt: (b.w_pt * frac_len).max(12.0),
+                    h_pt: b.h_pt.max(b.size_pt * 1.25),
+                });
+                search_from = byte_pos + needle.len().max(1);
+            }
+        }
+        out
+    }
+
+    /// Concatenates text from currently selected blocks in Read mode in reading order.
+    pub fn selected_read_text(&self) -> String {
+        if self.read_selected_blocks.is_empty() {
+            return String::new();
+        }
+        let mut picked: Vec<&crate::pdf_import::PdfTextBlock> = self
+            .blocks
+            .iter()
+            .filter(|b| !b.deleted && self.read_selected_blocks.contains(&b.id))
+            .collect();
+        picked.sort_by(|a, b| {
+            a.page
+                .cmp(&b.page)
+                .then_with(|| a.y_pt.total_cmp(&b.y_pt))
+                .then_with(|| a.x_pt.total_cmp(&b.x_pt))
+        });
+        picked
+            .into_iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn checkpoint(&mut self) {
@@ -180,12 +452,36 @@ impl PdfExactView {
         let fresh_blocks = crate::pdf_import::extract_editable_blocks(&arc).unwrap_or_default();
         self.next_block_id = fresh_blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
         self.bytes = arc;
+        self.extra_sources.clear();
+        self.page_order = self
+            .page_dims_pt
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| crate::pdf::PdfPageRef {
+                source_idx: 0,
+                page_idx: i,
+                rotation_deg: 0,
+                width_pt: w,
+                height_pt: h,
+            })
+            .collect();
+        self.selected_pages.clear();
+        self.pages_modified = false;
         self.blocks = fresh_blocks;
         self.textures.clear();
+        self.thumb_textures.clear();
         self.selected_block = None;
         self.adding_text_box = false;
         self.editing_checkpointed = None;
         self.drag = PdfBlockDrag::None;
+        self.read_selected_blocks.clear();
+        self.read_drag_start = None;
+        self.read_drag_cur = None;
+        self.annotations.clear();
+        self.annot_tool = crate::pdf_annot::PdfAnnotTool::None;
+        self.selected_annot = None;
+        self.annot_drag_start = None;
+        self.annot_drag_cur = None;
         self.undo.clear();
         self.redo.clear();
     }
@@ -223,6 +519,9 @@ pub struct Tab {
     image_textures: std::collections::HashMap<u64, (usize, egui::TextureHandle)>,
     pub drag: CanvasDrag,
     pub pdf_view: Option<PdfExactView>,
+    pub collapsed_headings: std::collections::BTreeSet<usize>,
+    pub context_menu_open: bool,
+    pub is_dragging_selection: bool,
 }
 
 /// Exclusive pointer drag interaction active on the document canvas.
@@ -238,6 +537,12 @@ pub enum CanvasDrag {
         start_pos: Pos2,
         w0_in: f32,
         h0_in: f32,
+    },
+    MovingImage {
+        id: u64,
+        from_para: usize,
+        start_pos: Pos2,
+        hover_target: Option<(usize, crate::doc::ImageAnchor)>,
     },
     ResizingTableCol {
         table_id: u32,
@@ -266,6 +571,10 @@ impl CanvasDrag {
 
     pub fn is_resizing_image(self) -> bool {
         matches!(self, Self::ResizingImage { .. })
+    }
+
+    pub fn is_moving_image(self) -> bool {
+        matches!(self, Self::MovingImage { .. })
     }
 
     pub fn resizing_image_id(self) -> Option<u64> {
@@ -297,6 +606,11 @@ pub struct ViewOpts<'a> {
     pub speller: Option<&'a crate::spell::Speller>,
     pub mode: DocMode,
     pub shortcuts: ShortcutPreset,
+    pub pdf_filter: crate::pdf::PdfReadFilter,
+    pub pdf_matches: &'a [PdfSearchMatch],
+    pub pdf_active_match: Option<usize>,
+    pub two_page: bool,
+    pub focus_mode: bool,
 }
 
 pub struct SmartCorrect<'a> {
@@ -347,6 +661,50 @@ pub enum Cmd {
     PageSetup,
 }
 
+/// Descriptor for a single Slash Command (`/`) item in the editor palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub keywords: &'static str,
+}
+
+pub const SLASH_ITEMS: &[SlashItem] = &[
+    SlashItem { id: "h1", label: "Heading 1", desc: "Large section heading", keywords: "h1 heading title" },
+    SlashItem { id: "h2", label: "Heading 2", desc: "Subsection heading", keywords: "h2 heading subtitle" },
+    SlashItem { id: "h3", label: "Heading 3", desc: "Small heading", keywords: "h3 heading" },
+    SlashItem { id: "bullet", label: "Bullet List", desc: "Unordered bulleted list", keywords: "bullet list ul" },
+    SlashItem { id: "number", label: "Numbered List", desc: "Ordered numbered list", keywords: "number ordered ol list" },
+    SlashItem { id: "check", label: "Checklist", desc: "Interactive to-do checkbox", keywords: "check todo task checkbox" },
+    SlashItem { id: "quote", label: "Block Quote", desc: "Indented quotation block", keywords: "quote blockquote" },
+    SlashItem { id: "note", label: "Note Callout", desc: "Blue GFM [!NOTE] card", keywords: "note callout info admonition" },
+    SlashItem { id: "tip", label: "Tip Callout", desc: "Green GFM [!TIP] card", keywords: "tip callout hint admonition" },
+    SlashItem { id: "warning", label: "Warning Callout", desc: "Amber GFM [!WARNING] card", keywords: "warning callout alert admonition" },
+    SlashItem { id: "caution", label: "Caution Callout", desc: "Red GFM [!CAUTION] card", keywords: "caution danger callout admonition" },
+    SlashItem { id: "code", label: "Code Block", desc: "Syntax-highlighted code block", keywords: "code pre snippet rust python" },
+    SlashItem { id: "table", label: "Table (3 × 3)", desc: "Insert a 3×3 table", keywords: "table grid" },
+    SlashItem { id: "hr", label: "Divider", desc: "Horizontal divider rule", keywords: "hr divider line rule" },
+    SlashItem { id: "date", label: "Today's Date", desc: "Insert current date", keywords: "date today time" },
+    SlashItem { id: "page", label: "Page Break", desc: "Start a new page", keywords: "page break" },
+];
+
+/// Filters `SLASH_ITEMS` by a case-insensitive query typed after `/`.
+pub fn filter_slash_items(query: &str) -> Vec<&'static SlashItem> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return SLASH_ITEMS.iter().collect();
+    }
+    SLASH_ITEMS
+        .iter()
+        .filter(|it| {
+            it.id.contains(&q)
+                || it.label.to_ascii_lowercase().contains(&q)
+                || it.keywords.contains(&q)
+        })
+        .collect()
+}
+
 impl Tab {
     pub fn new(id: u64, name: String, doc: Document) -> Self {
         let initial_ver = DocVersion {
@@ -387,6 +745,9 @@ impl Tab {
             image_textures: Default::default(),
             drag: CanvasDrag::Idle,
             pdf_view: None,
+            collapsed_headings: std::collections::BTreeSet::new(),
+            context_menu_open: false,
+            is_dragging_selection: false,
         }
     }
 
@@ -413,8 +774,23 @@ impl Tab {
             return;
         }
         let next_block_id = blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        let page_order = page_dims_pt
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| crate::pdf::PdfPageRef {
+                source_idx: 0,
+                page_idx: i,
+                rotation_deg: 0,
+                width_pt: w,
+                height_pt: h,
+            })
+            .collect();
         self.pdf_view = Some(PdfExactView {
             bytes,
+            extra_sources: Vec::new(),
+            page_order,
+            selected_pages: std::collections::BTreeSet::new(),
+            pages_modified: false,
             page_dims_pt,
             mode: PdfMode::Read,
             blocks,
@@ -425,7 +801,18 @@ impl Tab {
             next_block_id,
             editing_checkpointed: None,
             drag: PdfBlockDrag::None,
+            read_selected_blocks: Vec::new(),
+            read_drag_start: None,
+            read_drag_cur: None,
+            annotations: Vec::new(),
+            annot_tool: crate::pdf_annot::PdfAnnotTool::None,
+            active_signature: None,
+            selected_annot: None,
+            next_annot_id: 1,
+            annot_drag_start: None,
+            annot_drag_cur: None,
             textures: std::collections::HashMap::new(),
+            thumb_textures: std::collections::HashMap::new(),
         });
     }
 
@@ -488,10 +875,46 @@ impl Tab {
     pub fn has_selection(&self) -> bool {
         self.caret != self.anchor
     }
+
+    /// If the caret is on a line starting with `/` (with no spaces), returns `(para_idx, query_after_slash)`.
+    pub fn slash_query(&self) -> Option<(usize, String)> {
+        if self.has_selection() || self.pdf_view.as_ref().is_some_and(|pv| pv.is_exact()) {
+            return None;
+        }
+        let pos = self.doc.clamp(self.caret);
+        let para = self.doc.paras.get(pos.p)?;
+        if pos.c == 0 || pos.c > 24 || para.text.first() != Some(&'/') {
+            return None;
+        }
+        let slice = &para.text[1..pos.c];
+        if slice.iter().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        Some((pos.p, slice.iter().collect()))
+    }
+
+    /// Removes the `/query` prefix on the active paragraph and returns true if removed.
+    pub fn clear_slash_prefix(&mut self, now: f64) -> bool {
+        let Some((p, _)) = self.slash_query() else {
+            return false;
+        };
+        let end_c = self.doc.clamp(self.caret).c;
+        self.checkpoint(EditKind::Other, now);
+        self.doc.delete_range(Pos::new(p, 0), Pos::new(p, end_c));
+        self.caret = Pos::new(p, 0);
+        self.anchor = self.caret;
+        self.changed();
+        true
+    }
     pub fn selection(&self) -> (Pos, Pos) {
         order(self.anchor, self.caret)
     }
     pub fn selected_text(&self) -> String {
+        if let Some(pv) = &self.pdf_view {
+            if pv.mode == PdfMode::Read && !pv.read_selected_blocks.is_empty() {
+                return pv.selected_read_text();
+            }
+        }
         let (a, b) = self.selection();
         self.doc.text_range(a, b)
     }
@@ -726,10 +1149,21 @@ impl Tab {
             self.changed();
             return;
         }
+        let prev_fmt = self.doc.paras[self.caret.p].fmt;
+        let was_special_block = prev_fmt.callout > 0
+            || prev_fmt.code_lang > 0
+            || prev_fmt.shading.is_some()
+            || !prev_fmt.pborders.is_empty()
+            || prev_fmt.style >= 2;
         let mut style = self.typing_style();
         style.link = 0;
+        style.chip_id = 0;
+        self.pending = None;
         self.caret = self.doc.split(self.caret);
-        if self.doc.paras[self.caret.p].text.is_empty() && self.doc.paras[self.caret.p].fmt.style == 0 {
+        if !was_special_block
+            && self.doc.paras[self.caret.p].text.is_empty()
+            && self.doc.paras[self.caret.p].fmt.style == 0
+        {
             self.doc.paras[self.caret.p].end_style = style;
         }
         self.anchor = self.caret;
@@ -758,9 +1192,15 @@ impl Tab {
         self.checkpoint(EditKind::Delete, now);
         if !self.delete_selection() {
             let para = &self.doc.paras[self.caret.p];
-            if self.caret.c == 0 && (para.fmt.list != ListKind::None || para.fmt.indent > 0 || para.fmt.hr || para.fmt.image_id > 0) {
+            if self.caret.c == 0
+                && (para.fmt.list != ListKind::None
+                    || para.fmt.indent > 0
+                    || para.fmt.hr
+                    || (para.fmt.image_id > 0 && para.text.is_empty()))
+            {
+                let empty_text = para.text.is_empty();
                 let f = &mut self.doc.paras[self.caret.p].fmt;
-                if f.image_id > 0 {
+                if f.image_id > 0 && empty_text {
                     f.image_id = 0;
                     self.selected_image = None;
                 } else if f.hr {
@@ -810,7 +1250,10 @@ impl Tab {
         }
         self.checkpoint(EditKind::Delete, now);
         if !self.delete_selection() {
-            if self.caret.c == 0 && self.doc.paras[self.caret.p].fmt.image_id > 0 {
+            if self.caret.c == 0
+                && self.doc.paras[self.caret.p].fmt.image_id > 0
+                && self.doc.paras[self.caret.p].text.is_empty()
+            {
                 self.doc.paras[self.caret.p].fmt.image_id = 0;
                 self.selected_image = None;
             } else {
@@ -831,10 +1274,39 @@ impl Tab {
         self.changed();
     }
 
-    pub fn insert_image(&mut self, img: DocImage, now: f64) {
+    pub fn insert_image(&mut self, mut img: DocImage, now: f64) {
         self.checkpoint(EditKind::Other, now);
         self.delete_selection();
         let img_id = img.id;
+        let cur_p = self.doc.clamp(self.caret).p;
+        let cur_has_text = !self.doc.paras[cur_p].text.is_empty();
+        let can_join_current = cur_has_text
+            && !self.doc.paras[cur_p].fmt.hr
+            && self.doc.paras[cur_p].fmt.image_id == 0;
+
+        if can_join_current {
+            // Smart Inline Join: weld the picture directly onto the active paragraph or bullet point!
+            let max_w_in = (self.doc.page.width - self.doc.page.margin_left - self.doc.page.margin_right).max(2.0);
+            let join_cap = (max_w_in * 0.42).clamp(1.2, 2.6);
+            if img.width_in > join_cap {
+                let aspect = img.aspect_ratio().max(0.1);
+                img.width_in = join_cap;
+                img.height_in = (join_cap / aspect).clamp(0.35, 8.0);
+            }
+            if img.anchor == crate::doc::ImageAnchor::Block {
+                img.anchor = crate::doc::ImageAnchor::JoinRight;
+            }
+            if self.doc.paras[cur_p].text.len() < 90 {
+                img.valign = 1; // vertically center single lines & short bullet points beside the image
+            }
+            self.doc.images.push(img);
+            self.doc.paras[cur_p].fmt.image_id = img_id;
+            self.selected_image = Some(img_id);
+            self.changed();
+            return;
+        }
+
+        // Empty line or paragraph already has an image -> standalone Block figure
         self.doc.images.push(img);
         if !self.doc.paras[self.caret.p].text.is_empty()
             || self.doc.paras[self.caret.p].fmt.hr
@@ -1088,13 +1560,22 @@ impl Tab {
 
     // ── layout ──────────────────────────────────────────────
     pub fn layout(&mut self, ctx: &egui::Context, opts: &ViewOpts) -> Rc<PageLayout> {
-        let key = LayoutKey { rev: self.rev, zoom: opts.zoom, draft: opts.draft || self.doc.pageless, ppp: ctx.pixels_per_point(), fonts_rev: opts.fonts_rev };
+        let key = LayoutKey {
+            rev: self.rev,
+            zoom: opts.zoom,
+            draft: opts.draft || self.doc.pageless,
+            two_page: opts.two_page,
+            ppp: ctx.pixels_per_point(),
+            fonts_rev: opts.fonts_rev,
+        };
         if let Some((k, l)) = &self.layout {
             if *k == key {
                 return l.clone();
             }
         }
-        let l = Rc::new(layout::build(ctx, &self.doc, opts.book, opts.zoom, opts.draft));
+        let mut built = layout::build(ctx, &self.doc, opts.book, opts.zoom, opts.draft);
+        built.two_page = opts.two_page;
+        let l = Rc::new(built);
         self.layout = Some((key, l.clone()));
         l
     }
@@ -1125,7 +1606,9 @@ impl Tab {
         }
         let kp = opts.shortcuts;
         let ctx_img_id = self.doc.paras[pos.p].fmt.image_id;
+        self.context_menu_open = false;
         resp.context_menu(|ui| {
+            self.context_menu_open = true;
             crate::chrome::fit_menu(
                 ui,
                 &[
@@ -1252,6 +1735,9 @@ impl Tab {
     }
 
     pub fn cached_pages(&self) -> usize {
+        if let Some(pv) = self.pdf_view.as_ref().filter(|pv| pv.is_exact()) {
+            return pv.page_order.len().max(1);
+        }
         self.layout.as_ref().map_or(1, |(_, l)| l.pages)
     }
 
@@ -1822,6 +2308,10 @@ impl Tab {
         }
 
         let adding_box = self.pdf_view.as_ref().is_some_and(|pv| pv.adding_text_box);
+        let annot_tool = self
+            .pdf_view
+            .as_ref()
+            .map_or(crate::pdf_annot::PdfAnnotTool::None, |pv| pv.annot_tool);
         let avail_w = ui.available_width();
         let px_per_pt = (layout::BASE_PPI / 72.0) * opts.zoom;
         let ppp = ui.ctx().pixels_per_point();
@@ -1830,18 +2320,46 @@ impl Tab {
 
         let mut total_h = PAGE_GAP;
         let mut max_w = avail_w;
-        let mut page_rects: Vec<(usize, Vec2, f32)> = Vec::new();
+        // (page_idx, page_size, x_offset_in_canvas, y_offset_in_canvas)
+        let mut page_rects: Vec<(usize, Vec2, Option<f32>, f32)> = Vec::new();
         if let Some(pv) = &self.pdf_view {
-            for (idx, &(w_pt, h_pt)) in pv.page_dims_pt.iter().enumerate() {
-                let sz = vec2(w_pt * px_per_pt, h_pt * px_per_pt);
-                max_w = max_w.max(sz.x + PAGE_GAP * 2.0);
-                page_rects.push((idx, sz, total_h));
-                total_h += sz.y + PAGE_GAP;
+            let n_pages = pv.page_dims_pt.len();
+            if opts.two_page && n_pages >= 2 {
+                let mut i = 0;
+                while i < n_pages {
+                    let (lw, lh) = pv.page_dims_pt[i];
+                    let lsz = vec2(lw * px_per_pt, lh * px_per_pt);
+                    if i + 1 < n_pages {
+                        let (rw, rh) = pv.page_dims_pt[i + 1];
+                        let rsz = vec2(rw * px_per_pt, rh * px_per_pt);
+                        let spread_w = lsz.x + PAGE_GAP + rsz.x;
+                        if avail_w >= spread_w + PAGE_GAP * 2.0 {
+                            max_w = max_w.max(spread_w + PAGE_GAP * 2.0);
+                            let base_x = ((avail_w - spread_w) * 0.5).max(PAGE_GAP);
+                            page_rects.push((i, lsz, Some(base_x), total_h));
+                            page_rects.push((i + 1, rsz, Some(base_x + lsz.x + PAGE_GAP), total_h));
+                            total_h += lsz.y.max(rsz.y) + PAGE_GAP;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    max_w = max_w.max(lsz.x + PAGE_GAP * 2.0);
+                    page_rects.push((i, lsz, None, total_h));
+                    total_h += lsz.y + PAGE_GAP;
+                    i += 1;
+                }
+            } else {
+                for (idx, &(w_pt, h_pt)) in pv.page_dims_pt.iter().enumerate() {
+                    let sz = vec2(w_pt * px_per_pt, h_pt * px_per_pt);
+                    max_w = max_w.max(sz.x + PAGE_GAP * 2.0);
+                    page_rects.push((idx, sz, None, total_h));
+                    total_h += sz.y + PAGE_GAP;
+                }
             }
         }
 
-        let (canvas, resp) = ui.allocate_exact_size(vec2(max_w, total_h.max(200.0)), Sense::click());
-        let resp = if adding_box {
+        let (canvas, resp) = ui.allocate_exact_size(vec2(max_w, total_h.max(200.0)), Sense::click_and_drag());
+        let resp = if adding_box || annot_tool != crate::pdf_annot::PdfAnnotTool::None {
             resp.on_hover_cursor(egui::CursorIcon::Crosshair)
         } else {
             resp
@@ -1853,11 +2371,17 @@ impl Tab {
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
 
         let mut page_screen_rects: Vec<(usize, Rect)> = Vec::with_capacity(page_rects.len());
+        let pdf_filter = opts.pdf_filter;
+        let paper_bg = match pdf_filter {
+            crate::pdf::PdfReadFilter::Original => Color32::WHITE,
+            crate::pdf::PdfReadFilter::WarmSepia => Color32::from_rgb(245, 236, 215),
+            crate::pdf::PdfReadFilter::NightPaper => Color32::from_rgb(22, 26, 33),
+        };
         if let Some(pv) = self.pdf_view.as_mut() {
-            // Evict textures from previous zoom levels to keep GPU memory bounded
-            pv.textures.retain(|&(_, sk), _| sk == scale_key);
-            for (idx, sz, top_y) in page_rects {
-                let x = canvas.min.x + ((canvas.width() - sz.x) * 0.5).max(PAGE_GAP);
+            // Evict textures from previous zoom levels or filters to keep GPU memory bounded
+            pv.textures.retain(|&(_, _, _, sk, flt), _| sk == scale_key && flt == pdf_filter);
+            for (idx, sz, spread_x, top_y) in page_rects {
+                let x = canvas.min.x + spread_x.unwrap_or_else(|| ((canvas.width() - sz.x) * 0.5).max(PAGE_GAP));
                 let rect = Rect::from_min_size(pos2(x, canvas.min.y + top_y), sz);
                 page_screen_rects.push((idx, rect));
                 if !rect.intersects(clip.expand(sz.y * 0.5)) {
@@ -1865,14 +2389,41 @@ impl Tab {
                 }
                 // Soft page drop shadow
                 painter.rect_filled(rect.translate(vec2(2.0, 3.0)), 2.0, Color32::from_black_alpha(28));
-                painter.rect_filled(rect, 0.0, Color32::WHITE);
+                painter.rect_filled(rect, 0.0, paper_bg);
 
-                let tex = pv.textures.entry((idx, scale_key)).or_insert_with(|| {
-                    let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(pv.bytes.clone(), idx, raster_scale)
+                let pref = pv.page_order.get(idx).cloned().unwrap_or(crate::pdf::PdfPageRef {
+                    source_idx: 0,
+                    page_idx: idx,
+                    rotation_deg: 0,
+                    width_pt: sz.x / px_per_pt,
+                    height_pt: sz.y / px_per_pt,
+                });
+                let src_bytes = if pref.source_idx == 0 {
+                    pv.bytes.clone()
+                } else {
+                    pv.extra_sources
+                        .get(pref.source_idx - 1)
+                        .cloned()
+                        .unwrap_or_else(|| pv.bytes.clone())
+                };
+                let tex_key = (pref.source_idx, pref.page_idx, pref.rotation_deg, scale_key, pdf_filter);
+                let tex = pv.textures.entry(tex_key).or_insert_with(|| {
+                    let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, raster_scale)
                         .unwrap_or((1, 1, vec![255, 255, 255, 255]));
-                    let img = egui::ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
+                    let turns = ((pref.rotation_deg / 90) % 4) as u8;
+                    let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
+                    crate::pdf::apply_pdf_read_filter(&mut frgba, pdf_filter);
+                    let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
                     ui.ctx().load_texture(
-                        format!("pdf_exact_{}_{}_{}", self.id, idx, scale_key),
+                        format!(
+                            "pdf_exact_{}_{}_{}_{}_{}_{}",
+                            self.id,
+                            pref.source_idx,
+                            pref.page_idx,
+                            pref.rotation_deg,
+                            scale_key,
+                            pdf_filter.id()
+                        ),
                         img,
                         crisp_image_texture_options(),
                     )
@@ -2055,6 +2606,351 @@ impl Tab {
                                     clicked_block = Some(b.id);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Composite live Ctrl+F search highlights & Read-mode text selection over Exact PDF pages
+        if !opts.pdf_matches.is_empty() {
+            for (mi, m) in opts.pdf_matches.iter().enumerate() {
+                if let Some(&(_, page_rect)) = page_screen_rects.iter().find(|&&(pi, _)| pi == m.page) {
+                    if !page_rect.intersects(clip.expand(40.0)) {
+                        continue;
+                    }
+                    let mr = Rect::from_min_size(
+                        pos2(page_rect.min.x + m.x_pt * px_per_pt, page_rect.min.y + m.y_pt * px_per_pt),
+                        vec2(m.w_pt * px_per_pt, m.h_pt * px_per_pt),
+                    )
+                    .expand(1.5);
+                    let is_active = opts.pdf_active_match == Some(mi);
+                    let fill = if is_active {
+                        Color32::from_rgba_unmultiplied(249, 115, 22, 145)
+                    } else {
+                        Color32::from_rgba_unmultiplied(250, 204, 21, 115)
+                    };
+                    painter.rect_filled(mr, 2.5, fill);
+                    if is_active {
+                        painter.rect_stroke(mr, 2.5, Stroke::new(1.5, Color32::from_rgb(234, 88, 12)), StrokeKind::Outside);
+                    }
+                }
+            }
+        }
+
+        // Interactive PDF markup annotations (Highlight, Sticky Note, Signature Stamp, Permanent Redaction)
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if let Some(pv) = self.pdf_view.as_mut() {
+                pv.annot_tool = crate::pdf_annot::PdfAnnotTool::None;
+                pv.annot_drag_start = None;
+                pv.annot_drag_cur = None;
+                pv.selected_annot = None;
+            }
+        }
+        if ui.input(|i| i.key_pressed(Key::Delete)) {
+            if let Some(pv) = self.pdf_view.as_mut() {
+                if let Some(aid) = pv.selected_annot.take() {
+                    pv.annotations.retain(|a| a.id() != aid);
+                    self.dirty = true;
+                }
+            }
+        }
+
+        if let Some(pv) = self.pdf_view.as_mut() {
+            // Paint existing annotations
+            let sel_aid = pv.selected_annot;
+            for annot in &pv.annotations {
+                let Some(&(_, page_rect)) = page_screen_rects.iter().find(|&&(pi, _)| pi == annot.page()) else {
+                    continue;
+                };
+                if !page_rect.intersects(clip.expand(40.0)) {
+                    continue;
+                }
+                let is_sel = sel_aid == Some(annot.id());
+                match annot {
+                    crate::pdf_annot::PdfAnnotation::Highlight { rect_pt, color, .. } => {
+                        let r = Rect::from_min_size(
+                            pos2(page_rect.min.x + rect_pt[0] * px_per_pt, page_rect.min.y + rect_pt[1] * px_per_pt),
+                            vec2(rect_pt[2] * px_per_pt, rect_pt[3] * px_per_pt),
+                        );
+                        painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 105));
+                        if is_sel {
+                            painter.rect_stroke(r, 2.0, Stroke::new(1.5, th.accent), StrokeKind::Outside);
+                        }
+                    }
+                    crate::pdf_annot::PdfAnnotation::StickyNote { x_pt, y_pt, text, color, .. } => {
+                        let pos = pos2(page_rect.min.x + *x_pt * px_per_pt, page_rect.min.y + *y_pt * px_per_pt);
+                        let nr = Rect::from_min_size(pos, vec2(140.0 * opts.zoom, 24.0 * opts.zoom));
+                        painter.rect_filled(nr, 4.0, Color32::from_rgb(color[0], color[1], color[2]));
+                        painter.rect_stroke(
+                            nr,
+                            4.0,
+                            Stroke::new(if is_sel { 1.8 } else { 1.0 }, if is_sel { th.accent } else { Color32::from_rgb(180, 140, 20) }),
+                            StrokeKind::Inside,
+                        );
+                        let lbl = if text.trim().is_empty() { "Sticky Note" } else { text.trim() };
+                        let short: String = lbl.chars().take(24).collect();
+                        painter.text(
+                            pos2(nr.min.x + 6.0, nr.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            short,
+                            egui::FontId::proportional((10.5 * opts.zoom).clamp(8.0, 16.0)),
+                            Color32::from_rgb(40, 32, 12),
+                        );
+                    }
+                    crate::pdf_annot::PdfAnnotation::Signature { rect_pt, strokes, color, .. } => {
+                        let r = Rect::from_min_size(
+                            pos2(page_rect.min.x + rect_pt[0] * px_per_pt, page_rect.min.y + rect_pt[1] * px_per_pt),
+                            vec2(rect_pt[2] * px_per_pt, rect_pt[3] * px_per_pt),
+                        );
+                        let ink = Color32::from_rgb(color[0], color[1], color[2]);
+                        for stroke in strokes {
+                            let pts: Vec<Pos2> = stroke
+                                .iter()
+                                .map(|&[nx, ny]| pos2(r.min.x + nx * r.width(), r.min.y + ny * r.height()))
+                                .collect();
+                            if pts.len() >= 2 {
+                                painter.add(egui::Shape::line(pts, Stroke::new((1.8 * opts.zoom).clamp(1.2, 4.0), ink)));
+                            }
+                        }
+                        if is_sel {
+                            painter.rect_stroke(r.expand(2.0), 3.0, Stroke::new(1.5, th.accent), StrokeKind::Outside);
+                        }
+                    }
+                    crate::pdf_annot::PdfAnnotation::Redaction { rect_pt, .. } => {
+                        let r = Rect::from_min_size(
+                            pos2(page_rect.min.x + rect_pt[0] * px_per_pt, page_rect.min.y + rect_pt[1] * px_per_pt),
+                            vec2(rect_pt[2] * px_per_pt, rect_pt[3] * px_per_pt),
+                        );
+                        painter.rect_filled(r, 0.0, Color32::BLACK);
+                        painter.rect_stroke(
+                            r,
+                            0.0,
+                            Stroke::new(if is_sel { 2.0 } else { 1.0 }, Color32::from_rgb(220, 38, 38)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
+            }
+
+            // Handle active markup tool drag/click gestures
+            let active_tool = pv.annot_tool;
+            match active_tool {
+                crate::pdf_annot::PdfAnnotTool::Highlight | crate::pdf_annot::PdfAnnotTool::Redact => {
+                    if resp.drag_started() {
+                        if let Some(pp) = resp.interact_pointer_pos() {
+                            if let Some(&(pi, _)) = page_screen_rects.iter().find(|(_, r)| r.contains(pp)) {
+                                pv.annot_drag_start = Some((pi, pp));
+                                pv.annot_drag_cur = Some(pp);
+                            }
+                        }
+                    }
+                    if resp.dragged() {
+                        if let Some(pp) = resp.interact_pointer_pos() {
+                            pv.annot_drag_cur = Some(pp);
+                        }
+                    }
+                    if let (Some((_, p0)), Some(p1)) = (pv.annot_drag_start, pv.annot_drag_cur) {
+                        let preview = Rect::from_two_pos(p0, p1);
+                        if active_tool == crate::pdf_annot::PdfAnnotTool::Redact {
+                            painter.rect_filled(preview, 0.0, Color32::from_black_alpha(210));
+                            painter.rect_stroke(preview, 0.0, Stroke::new(1.2, Color32::from_rgb(220, 38, 38)), StrokeKind::Outside);
+                        } else {
+                            painter.rect_filled(preview, 2.0, Color32::from_rgba_unmultiplied(254, 240, 138, 120));
+                            painter.rect_stroke(preview, 2.0, Stroke::new(1.0, Color32::from_rgb(202, 138, 4)), StrokeKind::Outside);
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        if let (Some((pi, p0)), Some(p1)) = (pv.annot_drag_start.take(), pv.annot_drag_cur.take()) {
+                            let sr = Rect::from_two_pos(p0, p1);
+                            if sr.width() >= 6.0 && sr.height() >= 4.0 {
+                                if let Some(&(_, page_rect)) = page_screen_rects.iter().find(|&&(idx, _)| idx == pi) {
+                                    let rect_pt = [
+                                        ((sr.min.x - page_rect.min.x) / px_per_pt).max(0.0),
+                                        ((sr.min.y - page_rect.min.y) / px_per_pt).max(0.0),
+                                        sr.width() / px_per_pt,
+                                        sr.height() / px_per_pt,
+                                    ];
+                                    let id = pv.next_annot_id;
+                                    pv.next_annot_id += 1;
+                                    if active_tool == crate::pdf_annot::PdfAnnotTool::Redact {
+                                        pv.annotations.push(crate::pdf_annot::PdfAnnotation::Redaction {
+                                            id,
+                                            page: pi,
+                                            rect_pt,
+                                        });
+                                    } else {
+                                        pv.annotations.push(crate::pdf_annot::PdfAnnotation::Highlight {
+                                            id,
+                                            page: pi,
+                                            rect_pt,
+                                            color: [254, 240, 138],
+                                        });
+                                    }
+                                    pv.selected_annot = Some(id);
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::pdf_annot::PdfAnnotTool::StickyNote => {
+                    if resp.clicked() {
+                        if let Some(pp) = resp.interact_pointer_pos() {
+                            if let Some(&(pi, page_rect)) = page_screen_rects.iter().find(|(_, r)| r.contains(pp)) {
+                                let id = pv.next_annot_id;
+                                pv.next_annot_id += 1;
+                                pv.annotations.push(crate::pdf_annot::PdfAnnotation::StickyNote {
+                                    id,
+                                    page: pi,
+                                    x_pt: ((pp.x - page_rect.min.x) / px_per_pt).max(0.0),
+                                    y_pt: ((pp.y - page_rect.min.y) / px_per_pt).max(0.0),
+                                    text: "Note".into(),
+                                    color: [254, 243, 199],
+                                });
+                                pv.selected_annot = Some(id);
+                                pv.annot_tool = crate::pdf_annot::PdfAnnotTool::None;
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                crate::pdf_annot::PdfAnnotTool::Signature => {
+                    if resp.clicked() {
+                        if let Some(pp) = resp.interact_pointer_pos() {
+                            if let Some(&(pi, page_rect)) = page_screen_rects.iter().find(|(_, r)| r.contains(pp)) {
+                                if let Some(sig) = pv.active_signature.clone() {
+                                    let sig_w = 140.0f32;
+                                    let sig_h = 46.0f32;
+                                    let x_pt = ((pp.x - page_rect.min.x) / px_per_pt - sig_w * 0.5).max(0.0);
+                                    let y_pt = ((pp.y - page_rect.min.y) / px_per_pt - sig_h * 0.5).max(0.0);
+                                    let id = pv.next_annot_id;
+                                    pv.next_annot_id += 1;
+                                    pv.annotations.push(crate::pdf_annot::PdfAnnotation::Signature {
+                                        id,
+                                        page: pi,
+                                        rect_pt: [x_pt, y_pt, sig_w, sig_h],
+                                        strokes: sig.strokes,
+                                        color: [20, 32, 68],
+                                    });
+                                    pv.selected_annot = Some(id);
+                                    pv.annot_tool = crate::pdf_annot::PdfAnnotTool::None;
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::pdf_annot::PdfAnnotTool::None => {}
+            }
+
+            // Inline editor for selected StickyNote
+            if let Some(sel_id) = pv.selected_annot {
+                if let Some(crate::pdf_annot::PdfAnnotation::StickyNote { page, x_pt, y_pt, text, .. }) =
+                    pv.annotations.iter_mut().find(|a| a.id() == sel_id)
+                {
+                    if let Some(&(_, page_rect)) = page_screen_rects.iter().find(|&&(pi, _)| pi == *page) {
+                        let edit_pos = pos2(page_rect.min.x + *x_pt * px_per_pt, page_rect.min.y + (*y_pt + 26.0) * px_per_pt);
+                        egui::Area::new(ui.make_persistent_id(("pdf_sticky_edit", self.id, sel_id)))
+                            .fixed_pos(edit_pos)
+                            .order(egui::Order::Foreground)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style())
+                                    .fill(Color32::from_rgb(254, 249, 195))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(202, 138, 4)))
+                                    .show(ui, |ui| {
+                                        ui.set_width(200.0);
+                                        if ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(192.0)).changed() {
+                                            self.dirty = true;
+                                        }
+                                    });
+                            });
+                    }
+                }
+            }
+        }
+
+        // Read-mode click/drag text block selection & Ctrl+C copy directly off Exact PDFs
+        if !is_edit && annot_tool == crate::pdf_annot::PdfAnnotTool::None {
+            if let Some(pv) = self.pdf_view.as_mut() {
+                if resp.drag_started() {
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        if let Some(&(page_idx, _)) = page_screen_rects.iter().find(|(_, r)| r.contains(pp)) {
+                            pv.read_drag_start = Some((page_idx, pp));
+                            pv.read_drag_cur = Some(pp);
+                        }
+                    }
+                }
+                if resp.dragged() {
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        pv.read_drag_cur = Some(pp);
+                    }
+                }
+                if let (Some((drag_page, p0)), Some(p1)) = (pv.read_drag_start, pv.read_drag_cur) {
+                    let sel_rect = Rect::from_two_pos(p0, p1);
+                    painter.rect_filled(sel_rect, 2.0, th.accent.gamma_multiply(0.14));
+                    painter.rect_stroke(sel_rect, 2.0, Stroke::new(1.0, th.accent.gamma_multiply(0.7)), StrokeKind::Inside);
+                    if let Some(&(_, page_rect)) = page_screen_rects.iter().find(|&&(pi, _)| pi == drag_page) {
+                        pv.read_selected_blocks.clear();
+                        for b in &pv.blocks {
+                            if b.deleted || b.page != drag_page {
+                                continue;
+                            }
+                            let br = Rect::from_min_size(
+                                pos2(page_rect.min.x + b.x_pt * px_per_pt, page_rect.min.y + b.y_pt * px_per_pt),
+                                vec2(b.w_pt * px_per_pt, b.h_pt.max(b.size_pt * 1.25) * px_per_pt),
+                            );
+                            if br.intersects(sel_rect) {
+                                pv.read_selected_blocks.push(b.id);
+                            }
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    pv.read_drag_start = None;
+                    pv.read_drag_cur = None;
+                }
+                if resp.clicked() {
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        let mut hit = None;
+                        for &(page_idx, page_rect) in &page_screen_rects {
+                            if !page_rect.contains(pp) {
+                                continue;
+                            }
+                            for b in &pv.blocks {
+                                if b.deleted || b.page != page_idx {
+                                    continue;
+                                }
+                                let br = Rect::from_min_size(
+                                    pos2(page_rect.min.x + b.x_pt * px_per_pt, page_rect.min.y + b.y_pt * px_per_pt),
+                                    vec2(b.w_pt * px_per_pt, b.h_pt.max(b.size_pt * 1.25) * px_per_pt),
+                                )
+                                .expand(2.0);
+                                if br.contains(pp) {
+                                    hit = Some(b.id);
+                                    break;
+                                }
+                            }
+                        }
+                        pv.read_selected_blocks.clear();
+                        if let Some(id) = hit {
+                            pv.read_selected_blocks.push(id);
+                        }
+                    }
+                }
+                // Highlight selected blocks in Read mode
+                for &(page_idx, page_rect) in &page_screen_rects {
+                    if !page_rect.intersects(clip.expand(40.0)) {
+                        continue;
+                    }
+                    for b in &pv.blocks {
+                        if !b.deleted && b.page == page_idx && pv.read_selected_blocks.contains(&b.id) {
+                            let br = Rect::from_min_size(
+                                pos2(page_rect.min.x + b.x_pt * px_per_pt, page_rect.min.y + b.y_pt * px_per_pt),
+                                vec2(b.w_pt * px_per_pt, b.h_pt.max(b.size_pt * 1.25) * px_per_pt),
+                            )
+                            .expand(1.5);
+                            painter.rect_filled(br, 2.0, th.selection);
                         }
                     }
                 }
@@ -2372,21 +3268,13 @@ impl Tab {
                     let by = o.y + (gh - box_s) * 0.5;
                     checkbox_rects.push((l.para, Rect::from_min_size(pos2(bx, by), vec2(box_s, box_s)).expand(3.0)));
                 }
-                if pfmt.image_id > 0 {
-                    let o = lay.line_origin(l, canvas.min, canvas.width());
-                    let indent = self.doc.block_left_in(&pfmt).max(0.0) * lay.ppi;
-                    let avail =
-                        (lay.content_size.x - indent - pfmt.right_in * lay.ppi).max(lay.ppi * 0.8);
-                    if let Some((img_w, img_h, _cap_h, total_h)) =
-                        layout::image_box(&self.doc, pfmt.image_id, avail, lay.ppi)
-                    {
-                        let pad_top = 4.0 * (lay.ppi / 72.0);
-                        let img_r = Rect::from_min_size(pos2(o.x, o.y + pad_top), vec2(img_w, img_h));
-                        let full_r = Rect::from_min_size(pos2(o.x, o.y), vec2(img_w, total_h));
-                        image_rects.push((l.para, pfmt.image_id, img_r, full_r));
-                    }
-                }
             }
+        }
+        for li_img in &lay.images {
+            let page_origin = canvas.min + lay.page_origin(li_img.page, canvas.width()).to_vec2() + lay.content_offset;
+            let img_r = li_img.img_rect.translate(page_origin.to_vec2());
+            let full_r = li_img.full_rect.translate(page_origin.to_vec2());
+            image_rects.push((li_img.para, li_img.image_id, img_r, full_r));
         }
         self.selected_image_rect = self.selected_image.and_then(|sel_id| {
             image_rects
@@ -2725,10 +3613,72 @@ impl Tab {
             }
         }
 
+        // Magnetic Drag-to-Reanchor: drag an image body to weld it onto any paragraph (left/right/block)!
+        if self.drag.is_idle()
+            && opts.mode != DocMode::Viewing
+            && hover_handle.is_none()
+            && resp.drag_started()
+        {
+            if let Some(pp) = resp.interact_pointer_pos() {
+                if let Some(&(pi, img_id, _img_r, _)) = image_rects.iter().find(|(_, _, ir, _)| ir.contains(pp)) {
+                    self.selected_image = Some(img_id);
+                    self.drag = CanvasDrag::MovingImage {
+                        id: img_id,
+                        from_para: pi,
+                        start_pos: pp,
+                        hover_target: None,
+                    };
+                }
+            }
+        }
+        if let CanvasDrag::MovingImage {
+            id: img_id,
+            from_para,
+            start_pos,
+            mut hover_target,
+        } = self.drag
+        {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(cur_pt) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) {
+                    if cur_pt.distance(start_pos) > 5.0 {
+                        let target_p = self.hit(&lay, canvas, cur_pt).p;
+                        let target_page = lay.lines.iter().find(|l| l.para == target_p).map_or(0, |l| l.page);
+                        let page_origin = canvas.min + lay.page_origin(target_page, canvas.width()).to_vec2() + lay.content_offset;
+                        let page_mid_x = page_origin.x + lay.content_size.x * 0.5;
+                        let target_empty = self.doc.paras.get(target_p).is_none_or(|p| p.text.is_empty());
+                        let anchor = if target_empty {
+                            crate::doc::ImageAnchor::Block
+                        } else if cur_pt.x < page_mid_x {
+                            crate::doc::ImageAnchor::JoinLeft
+                        } else {
+                            crate::doc::ImageAnchor::JoinRight
+                        };
+                        hover_target = Some((target_p, anchor));
+                    }
+                }
+                self.drag = CanvasDrag::MovingImage {
+                    id: img_id,
+                    from_para,
+                    start_pos,
+                    hover_target,
+                };
+            } else {
+                if let Some((target_p, anchor)) = hover_target {
+                    self.checkpoint(EditKind::Other, now);
+                    if self.doc.reanchor_image(img_id, target_p, anchor).is_some() {
+                        self.selected_image = Some(img_id);
+                        self.changed();
+                    }
+                }
+                self.drag = CanvasDrag::Idle;
+            }
+        }
+
         let over_checkbox = hover_pos.is_some_and(|hp| checkbox_rects.iter().any(|(_, r)| r.contains(hp)));
         let over_image = hover_pos.is_some_and(|hp| image_rects.iter().any(|(_, _, _, fr)| fr.contains(hp)));
         let cursor_icon = match self.drag {
             CanvasDrag::ResizingImage { handle, .. } => handle_cursor(handle),
+            CanvasDrag::MovingImage { .. } => egui::CursorIcon::Grabbing,
             CanvasDrag::ResizingTableCol { .. } => egui::CursorIcon::ResizeHorizontal,
             CanvasDrag::ResizingTableRow { .. } => egui::CursorIcon::ResizeVertical,
             CanvasDrag::Idle | CanvasDrag::SelectingCells { .. } => {
@@ -2738,14 +3688,17 @@ impl Tab {
                     egui::CursorIcon::ResizeHorizontal
                 } else if hover_row_edge.is_some() {
                     egui::CursorIcon::ResizeVertical
-                } else if hover_col_hdr.is_some() || hover_row_hdr.is_some() || over_checkbox || over_image {
+                } else if hover_col_hdr.is_some() || hover_row_hdr.is_some() || over_checkbox {
                     egui::CursorIcon::PointingHand
+                } else if over_image {
+                    egui::CursorIcon::Grab
                 } else {
                     egui::CursorIcon::Text
                 }
             }
         };
         let resp = resp.on_hover_cursor(cursor_icon);
+        self.is_dragging_selection = resp.dragged() && matches!(self.drag, CanvasDrag::Idle | CanvasDrag::SelectingCells { .. });
 
         // mouse
         if resp.clicked() || resp.drag_started() || resp.double_clicked() || resp.triple_clicked() {
@@ -2764,7 +3717,7 @@ impl Tab {
             }
         }
         let mut clicked_image = false;
-        if !toggled_checkbox && !self.drag.is_resizing_image() && hover_handle.is_none() {
+        if !toggled_checkbox && !self.drag.is_resizing_image() && !self.drag.is_moving_image() && hover_handle.is_none() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 if let Some(&(pi, img_id, _, _)) = image_rects.iter().find(|(_, _, _, fr)| fr.expand(4.0).contains(pp)) {
                     if resp.clicked() || resp.double_clicked() || ui.input(|i| i.pointer.primary_pressed()) {
@@ -3149,109 +4102,16 @@ impl Tab {
                 painter.line_segment([pos2(content_x, y_mid), pos2(content_x + lay.content_size.x, y_mid)], Stroke::new(hr_w, hr_col));
             }
 
-            // Embedded image block + caption + interactive resize handles
-            if pfmt.image_id > 0 && l.first_in_para {
-                let indent =
-                    self.doc.block_left_in(&pfmt).max(0.0) * lay.ppi + pfmt.right_in * lay.ppi;
-                let cell_avail = if pfmt.table_id > 0 {
-                    lay.cells
-                        .iter()
-                        .find(|c| c.table_id == pfmt.table_id && c.row == pfmt.table_row && c.col == pfmt.table_col && c.page == l.page)
-                        .map(|c| (c.rect.width() - 8.0).max(12.0))
-                } else {
-                    None
-                };
-                let avail = cell_avail.unwrap_or_else(|| (lay.content_size.x - indent).max(lay.ppi * 0.25));
-                if let Some((img_w, img_h, _cap_h, total_h)) = layout::image_box(&self.doc, pfmt.image_id, avail, lay.ppi) {
-                    let scale = lay.ppi / 72.0;
-                    let seamless = self.doc.image(pfmt.image_id).is_some_and(|im| im.seamless);
-                    let pad_top = if seamless { 1.0 * scale } else { 3.0 * scale };
-                    let ppp = ui.ctx().pixels_per_point();
-                    let img_pos = snap_pos(pos2(o.x, o.y + pad_top), ppp);
-                    let img_r = Rect::from_min_size(img_pos, vec2(img_w, img_h));
-                    let full_r = Rect::from_min_size(pos2(o.x, o.y), vec2(img_w, total_h));
-                    let tex_opt = if let Some(doc_img) = self.doc.image(pfmt.image_id) {
-                        let b64_len = doc_img.png_b64.len();
-                        let needs_load = self.image_textures.get(&pfmt.image_id).is_none_or(|(len, _)| *len != b64_len);
-                        if needs_load {
-                            if let Some((w, h, rgba)) = doc_img.decode_rgba() {
-                                let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                                let handle = ui.ctx().load_texture(
-                                    format!("doc-img-{}-{b64_len}", pfmt.image_id),
-                                    cimg,
-                                    crisp_image_texture_options(),
-                                );
-                                self.image_textures.insert(pfmt.image_id, (b64_len, handle));
-                            }
-                        }
-                        self.image_textures.get(&pfmt.image_id).map(|(_, h)| h.id())
-                    } else {
-                        None
-                    };
-                    let is_sel = self.selected_image == Some(pfmt.image_id);
-                    let is_hov = hover_pos.is_some_and(|hp| full_r.expand(4.0).contains(hp));
-                    if !seamless || is_sel || is_hov {
-                        painter.rect_filled(img_r.translate(vec2(0.0, 1.5)).expand(1.0), 4.0, Color32::from_black_alpha(16));
-                    }
-                    if let Some(tid) = tex_opt {
-                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                        painter.image(tid, img_r, uv, Color32::WHITE);
-                    } else {
-                        painter.rect_filled(img_r, 4.0, Color32::from_gray(235));
-                    }
-                    if !seamless || is_sel || is_hov {
-                        painter.rect_stroke(img_r, 3.0, Stroke::new(1.0, Color32::from_black_alpha(28)), StrokeKind::Inside);
-                    }
-                    if let Some(doc_img) = self.doc.image(pfmt.image_id) {
-                        if !doc_img.caption.is_empty() {
-                            let cap_font = egui::FontId::new((10.0 * scale).max(8.5), egui::FontFamily::Proportional);
-                            let cap_y = img_r.max.y + 5.0 * scale;
-                            painter.text(
-                                pos2(img_r.center().x, cap_y),
-                                egui::Align2::CENTER_TOP,
-                                &doc_img.caption,
-                                cap_font,
-                                Color32::from_rgb(78, 86, 102),
-                            );
-                        } else if is_sel || is_hov {
-                            let cap_font = egui::FontId::new((9.5 * scale).max(8.5), egui::FontFamily::Proportional);
-                            let cap_y = img_r.max.y + 4.0 * scale;
-                            painter.text(
-                                pos2(img_r.center().x, cap_y),
-                                egui::Align2::CENTER_TOP,
-                                "+ Add a caption in the bar below (or double-click image)…",
-                                cap_font,
-                                th.accent.gamma_multiply(0.85),
-                            );
-                        }
-                        if is_sel || is_hov || self.drag.resizing_image_id() == Some(pfmt.image_id) {
-                            let stroke_w = if is_sel { 2.0 } else { 1.2 };
-                            painter.rect_stroke(img_r, 2.0, Stroke::new(stroke_w, th.accent), StrokeKind::Outside);
-                            for (hi, hpt) in image_handle_points(img_r).into_iter().enumerate() {
-                                let hr = Rect::from_center_size(hpt, vec2(8.5, 8.5));
-                                let active_h = self.drag.resizing_image_handle() == Some((pfmt.image_id, hi as u8))
-                                    || hover_handle.is_some_and(|(id, idx, _)| id == pfmt.image_id && idx == hi as u8);
-                                painter.rect_filled(hr, 2.0, if active_h { th.accent } else { Color32::WHITE });
-                                painter.rect_stroke(hr, 2.0, Stroke::new(1.5, th.accent), StrokeKind::Inside);
-                            }
-                            if is_sel || self.drag.resizing_image_id() == Some(pfmt.image_id) {
-                                let dim_txt = format!("{:.2} × {:.2} in", doc_img.width_in, doc_img.height_in);
-                                let badge_rect = Rect::from_min_size(
-                                    pos2((img_r.max.x - 94.0).max(img_r.min.x + 4.0), (img_r.max.y - 24.0).max(img_r.min.y + 4.0)),
-                                    vec2(88.0, 18.0),
-                                );
-                                painter.rect_filled(badge_rect, 4.0, Color32::from_black_alpha(175));
-                                painter.text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    dim_txt,
-                                    egui::FontId::proportional(10.5),
-                                    Color32::WHITE,
-                                );
-                            }
-                        }
-                    }
-                }
+            // Standalone Block images are painted in the dedicated `lay.images` pass below;
+            // skip the dummy space line for Block images, while letting Joined/Inline paragraphs
+            // paint their connected text lines right beside their anchored image!
+            if pfmt.image_id > 0
+                && self
+                    .doc
+                    .image(pfmt.image_id)
+                    .is_none_or(|im| im.anchor == crate::doc::ImageAnchor::Block)
+            {
+                continue;
             }
 
             // Active comment highlights on this paragraph
@@ -3405,11 +4265,243 @@ impl Tab {
                 let cx0 = o.x - l.x;
                 painter.text(pos2(cx0, y), egui::Align2::LEFT_BOTTOM, "— page break —", egui::FontId::proportional(9.0), th.accent.gamma_multiply(0.7));
             }
+            // GFM Callout badge header on the first paragraph of a callout block
+            if l.first_in_para && pfmt.callout > 0 && (l.para == 0 || self.doc.paras[l.para - 1].fmt.callout != pfmt.callout) {
+                if let Some((_, lbl, acc, _)) = crate::doc::callout_meta(pfmt.callout) {
+                    let badge_pos = pos2(o.x, o.y - 11.0 * opts.zoom);
+                    let badge_col = Color32::from_rgb(acc[0], acc[1], acc[2]);
+                    painter.text(
+                        badge_pos,
+                        egui::Align2::LEFT_CENTER,
+                        lbl,
+                        egui::FontId::proportional((9.5 * opts.zoom).clamp(8.0, 13.0)),
+                        badge_col,
+                    );
+                }
+            }
+            // Interactive Language Picker & Copy Code pills on the first line of a Code block
+            if l.first_in_para && pfmt.style == 10 && (l.para == 0 || self.doc.paras[l.para - 1].fmt.style != 10) {
+                let block_right = content_x + lay.content_size.x - 4.0;
+                let pill_y = o.y - 2.0;
+                let lang = crate::syntax::CodeLang::from_id(pfmt.code_lang);
+                let copy_r = Rect::from_min_size(pos2(block_right - 40.0, pill_y), vec2(38.0, 16.0));
+                let lang_r = Rect::from_min_size(pos2(copy_r.min.x - 66.0, pill_y), vec2(62.0, 16.0));
+                let copy_resp = ui.interact(copy_r, ui.make_persistent_id(("code_copy", self.id, l.para)), Sense::click());
+                let lang_resp = ui.interact(lang_r, ui.make_persistent_id(("code_lang", self.id, l.para)), Sense::click());
+
+                painter.rect_filled(lang_r, 4.0, if lang_resp.hovered() { th.accent_soft } else { th.surface_subtle });
+                painter.rect_stroke(lang_r, 4.0, Stroke::new(0.8, th.border), StrokeKind::Inside);
+                painter.text(
+                    lang_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    lang.label(),
+                    egui::FontId::proportional(9.5),
+                    if lang_resp.hovered() { th.accent } else { th.subtle },
+                );
+                painter.rect_filled(copy_r, 4.0, if copy_resp.hovered() { th.accent_soft } else { th.surface_subtle });
+                painter.rect_stroke(copy_r, 4.0, Stroke::new(0.8, th.border), StrokeKind::Inside);
+                painter.text(
+                    copy_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Copy",
+                    egui::FontId::proportional(9.5),
+                    if copy_resp.hovered() { th.accent } else { th.subtle },
+                );
+
+                if copy_resp.on_hover_text("Copy code block to clipboard").clicked() {
+                    let mut code_lines = Vec::new();
+                    let mut k = l.para;
+                    while k < self.doc.paras.len() && self.doc.paras[k].fmt.style == 10 {
+                        code_lines.push(self.doc.paras[k].string());
+                        k += 1;
+                    }
+                    ui.ctx().copy_text(code_lines.join("\n"));
+                }
+                if lang_resp.on_hover_text("Click to cycle syntax highlighting language").clicked() {
+                    let next_lang = lang.next() as u8;
+                    let mut k = l.para;
+                    while k < self.doc.paras.len() && self.doc.paras[k].fmt.style == 10 {
+                        self.doc.paras[k].fmt.code_lang = next_lang;
+                        k += 1;
+                    }
+                    self.changed();
+                }
+            }
+            if opts.focus_mode && l.para != self.caret.p {
+                let bg = self.doc.page.background;
+                let veil = Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], 150);
+                let lw = l.xs.last().copied().unwrap_or(lay.content_size.x).max(lay.content_size.x);
+                painter.rect_filled(Rect::from_min_size(pos2(content_x - 24.0, o.y - 1.0), vec2(lw + 48.0, gh + 2.0)), 0.0, veil);
+            }
         }
         if let Some(vp) = visible_page {
             self.current_page = vp;
         } else if let Some(l) = lay.lines.get(caret_line) {
             self.current_page = l.page;
+        }
+
+        // Paint all standalone and anchored/joined images from `lay.images` with resize handles,
+        // live anchor tethers, and Magnetic Drag-to-Reanchor preview!
+        {
+            let scale = lay.ppi / 72.0;
+            let ppp = ui.ctx().pixels_per_point();
+            for li_img in &lay.images {
+                let page_origin = canvas.min + lay.page_origin(li_img.page, canvas.width()).to_vec2() + lay.content_offset;
+                let img_r_raw = li_img.img_rect.translate(page_origin.to_vec2());
+                let full_r = li_img.full_rect.translate(page_origin.to_vec2());
+                if !full_r.intersects(clip.expand(40.0)) {
+                    continue;
+                }
+                let img_r = Rect::from_min_size(snap_pos(img_r_raw.min, ppp), img_r_raw.size());
+                let Some(doc_img) = self.doc.image(li_img.image_id) else { continue };
+                let seamless = doc_img.seamless;
+                let b64_len = doc_img.png_b64.len();
+                let needs_load = self.image_textures.get(&li_img.image_id).is_none_or(|(len, _)| *len != b64_len);
+                if needs_load {
+                    if let Some((w, h, rgba)) = doc_img.decode_rgba() {
+                        let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                        let handle = ui.ctx().load_texture(
+                            format!("doc-img-{}-{b64_len}", li_img.image_id),
+                            cimg,
+                            crisp_image_texture_options(),
+                        );
+                        self.image_textures.insert(li_img.image_id, (b64_len, handle));
+                    }
+                }
+                let tex_opt = self.image_textures.get(&li_img.image_id).map(|(_, h)| h.id());
+                let is_sel = self.selected_image == Some(li_img.image_id);
+                let is_hov = hover_pos.is_some_and(|hp| full_r.expand(4.0).contains(hp));
+
+                if !seamless || is_sel || is_hov {
+                    painter.rect_filled(img_r.translate(vec2(0.0, 1.5)).expand(1.0), 4.0, Color32::from_black_alpha(16));
+                }
+                if let Some(tid) = tex_opt {
+                    painter.image(tid, img_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    painter.rect_filled(img_r, 4.0, Color32::from_gray(235));
+                }
+                if !seamless || is_sel || is_hov {
+                    painter.rect_stroke(img_r, 3.0, Stroke::new(1.0, Color32::from_black_alpha(28)), StrokeKind::Inside);
+                }
+
+                if !doc_img.caption.is_empty() {
+                    let cap_font = egui::FontId::new((10.0 * scale).max(8.5), egui::FontFamily::Proportional);
+                    painter.text(
+                        pos2(img_r.center().x, img_r.max.y + 5.0 * scale),
+                        egui::Align2::CENTER_TOP,
+                        &doc_img.caption,
+                        cap_font,
+                        Color32::from_rgb(78, 86, 102),
+                    );
+                } else if is_sel || is_hov {
+                    let cap_font = egui::FontId::new((9.5 * scale).max(8.5), egui::FontFamily::Proportional);
+                    painter.text(
+                        pos2(img_r.center().x, img_r.max.y + 4.0 * scale),
+                        egui::Align2::CENTER_TOP,
+                        "+ Add caption or drag picture to re-anchor…",
+                        cap_font,
+                        th.accent.gamma_multiply(0.85),
+                    );
+                }
+
+                // Visual anchor tether & connected-paragraph highlight when joined image is hovered or selected
+                if (is_sel || is_hov) && li_img.anchor.is_joined() {
+                    let mut para_rect: Option<Rect> = None;
+                    for l in lay.lines.iter().filter(|l| l.para == li_img.para && l.page == li_img.page) {
+                        let lo = lay.line_origin(l, canvas.min, canvas.width());
+                        let lw = l.xs.last().copied().unwrap_or(40.0).max(40.0);
+                        let lr = Rect::from_min_size(lo, vec2(lw, l.height));
+                        para_rect = Some(para_rect.map_or(lr, |acc| acc.union(lr)));
+                    }
+                    if let Some(pr) = para_rect {
+                        let pr_exp = pr.expand(3.0);
+                        painter.rect_filled(pr_exp, 4.0, th.accent.gamma_multiply(0.06));
+                        painter.rect_stroke(pr_exp, 4.0, Stroke::new(1.0, th.accent.gamma_multiply(0.45)), StrokeKind::Outside);
+                        let (p_from, p_to) = if img_r.center().x < pr_exp.center().x {
+                            (pos2(img_r.max.x, img_r.center().y), pos2(pr_exp.min.x, pr_exp.center().y))
+                        } else {
+                            (pos2(img_r.min.x, img_r.center().y), pos2(pr_exp.max.x, pr_exp.center().y))
+                        };
+                        painter.line_segment([p_from, p_to], Stroke::new(1.5, th.accent.gamma_multiply(0.75)));
+                        painter.circle_filled(p_to, 3.0, th.accent);
+                    }
+                    let anchor_badge = Rect::from_min_size(pos2(img_r.min.x + 4.0, img_r.min.y + 4.0), vec2(74.0, 17.0));
+                    painter.rect_filled(anchor_badge, 4.0, th.accent.gamma_multiply(0.9));
+                    painter.text(
+                        anchor_badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("⚓ {}", li_img.anchor.label()),
+                        egui::FontId::proportional(9.5),
+                        Color32::WHITE,
+                    );
+                }
+
+                if is_sel || is_hov || self.drag.resizing_image_id() == Some(li_img.image_id) {
+                    let stroke_w = if is_sel { 2.0 } else { 1.2 };
+                    painter.rect_stroke(img_r, 2.0, Stroke::new(stroke_w, th.accent), StrokeKind::Outside);
+                    for (hi, hpt) in image_handle_points(img_r).into_iter().enumerate() {
+                        let hr = Rect::from_center_size(hpt, vec2(8.5, 8.5));
+                        let active_h = self.drag.resizing_image_handle() == Some((li_img.image_id, hi as u8))
+                            || hover_handle.is_some_and(|(id, idx, _)| id == li_img.image_id && idx == hi as u8);
+                        painter.rect_filled(hr, 2.0, if active_h { th.accent } else { Color32::WHITE });
+                        painter.rect_stroke(hr, 2.0, Stroke::new(1.5, th.accent), StrokeKind::Inside);
+                    }
+                    if is_sel || self.drag.resizing_image_id() == Some(li_img.image_id) {
+                        let dim_txt = format!("{:.2} × {:.2} in", doc_img.width_in, doc_img.height_in);
+                        let badge_rect = Rect::from_min_size(
+                            pos2((img_r.max.x - 94.0).max(img_r.min.x + 4.0), (img_r.max.y - 24.0).max(img_r.min.y + 4.0)),
+                            vec2(88.0, 18.0),
+                        );
+                        painter.rect_filled(badge_rect, 4.0, Color32::from_black_alpha(175));
+                        painter.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            dim_txt,
+                            egui::FontId::proportional(10.5),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
+
+            // Live Magnetic Drop-Zone Overlay while dragging an image to re-anchor it to another paragraph
+            if let CanvasDrag::MovingImage {
+                hover_target: Some((tp, prop_anchor)),
+                ..
+            } = self.drag
+            {
+                let mut target_rect: Option<Rect> = None;
+                for l in lay.lines.iter().filter(|l| l.para == tp) {
+                    let lo = lay.line_origin(l, canvas.min, canvas.width());
+                    let lr = Rect::from_min_size(
+                        pos2(canvas.min.x + lay.page_origin(l.page, canvas.width()).x + lay.content_offset.x, lo.y),
+                        vec2(lay.content_size.x, l.height),
+                    );
+                    target_rect = Some(target_rect.map_or(lr, |acc| acc.union(lr)));
+                }
+                if let Some(tr) = target_rect {
+                    let tr_exp = tr.expand(3.0);
+                    painter.rect_filled(tr_exp, 5.0, th.accent.gamma_multiply(0.10));
+                    painter.rect_stroke(tr_exp, 5.0, Stroke::new(2.0, th.accent), StrokeKind::Outside);
+                    let drop_w = (tr_exp.width() * 0.28).clamp(50.0, 140.0);
+                    let ghost = match prop_anchor {
+                        crate::doc::ImageAnchor::JoinLeft => Rect::from_min_size(tr_exp.min, vec2(drop_w, tr_exp.height().max(32.0))),
+                        crate::doc::ImageAnchor::JoinRight => Rect::from_min_size(pos2(tr_exp.max.x - drop_w, tr_exp.min.y), vec2(drop_w, tr_exp.height().max(32.0))),
+                        _ => Rect::from_center_size(tr_exp.center(), vec2(drop_w, tr_exp.height().max(26.0))),
+                    };
+                    painter.rect_filled(ghost, 4.0, th.accent.gamma_multiply(0.24));
+                    painter.rect_stroke(ghost, 4.0, Stroke::new(1.5, th.accent), StrokeKind::Inside);
+                    let msg = match prop_anchor {
+                        crate::doc::ImageAnchor::JoinLeft => format!("⚓ Drop to join LEFT of ¶{}", tp + 1),
+                        crate::doc::ImageAnchor::JoinRight => format!("⚓ Drop to join RIGHT of ¶{}", tp + 1),
+                        crate::doc::ImageAnchor::Inline => format!("⚓ Drop INLINE with ¶{}", tp + 1),
+                        crate::doc::ImageAnchor::Block => format!("Drop standalone at ¶{}", tp + 1),
+                    };
+                    let pill_r = Rect::from_min_size(pos2(tr_exp.min.x, (tr_exp.min.y - 24.0).max(canvas.min.y + 4.0)), vec2(196.0, 20.0));
+                    painter.rect_filled(pill_r, 5.0, th.accent);
+                    painter.text(pill_r.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(11.0), Color32::WHITE);
+                }
+            }
         }
 
         // Paint active table row/column selection headers & resize edge highlight guides
@@ -3551,7 +4643,11 @@ impl Tab {
             }
         } else if self.scroll_to_caret {
             if let Some(cr) = caret_rect {
-                ui.scroll_to_rect(cr.expand2(vec2(40.0, 30.0)), None);
+                if opts.focus_mode {
+                    ui.scroll_to_rect(cr, Some(egui::Align::Center));
+                } else {
+                    ui.scroll_to_rect(cr.expand2(vec2(40.0, 30.0)), None);
+                }
             }
             self.scroll_to_caret = false;
         }
@@ -3897,5 +4993,191 @@ mod tests {
         assert_eq!(t.doc.cell_text(tid, 0, 0), "A");
         assert_eq!(t.doc.cell_text(tid, 0, 1), "1");
         assert!(t.doc.table_cell_para(tid, 0, 1).is_some());
+    }
+
+    #[test]
+    fn pdf_exact_search_and_read_selection_copy() {
+        let mut tab = Tab::new(1, "spec.pdf".into(), Document::default());
+        let blocks = vec![
+            crate::pdf_import::PdfTextBlock {
+                id: 1,
+                page: 0,
+                x_pt: 72.0,
+                y_pt: 72.0,
+                orig_x_pt: 72.0,
+                orig_y_pt: 72.0,
+                orig_w_pt: 200.0,
+                w_pt: 200.0,
+                h_pt: 14.0,
+                original_text: "Syllabary renders PDFs fast".into(),
+                text: "Syllabary renders PDFs fast".into(),
+                font: crate::doc::DEFAULT_FONT,
+                size_pt: 12.0,
+                bold: false,
+                italic: false,
+                align: Align::Left,
+                color: [0, 0, 0],
+                bg_color: [255, 255, 255],
+                deleted: false,
+                is_added: false,
+                modified: false,
+            },
+            crate::pdf_import::PdfTextBlock {
+                id: 2,
+                page: 1,
+                x_pt: 72.0,
+                y_pt: 120.0,
+                orig_x_pt: 72.0,
+                orig_y_pt: 120.0,
+                orig_w_pt: 200.0,
+                w_pt: 200.0,
+                h_pt: 14.0,
+                original_text: "Another fast pdf page".into(),
+                text: "Another fast pdf page".into(),
+                font: crate::doc::DEFAULT_FONT,
+                size_pt: 12.0,
+                bold: false,
+                italic: false,
+                align: Align::Left,
+                color: [0, 0, 0],
+                bg_color: [255, 255, 255],
+                deleted: false,
+                is_added: false,
+                modified: false,
+            },
+        ];
+        tab.attach_prepared_pdf_view(std::sync::Arc::new(Vec::new()), vec![(612.0, 792.0); 2], blocks);
+        let pv = tab.pdf_view.as_mut().unwrap();
+        let hits = pv.search_blocks("pdf", false);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].page, 0);
+        assert_eq!(hits[1].page, 1);
+        assert_eq!(pv.search_blocks("PDF", true).len(), 1);
+
+        pv.read_selected_blocks = vec![2, 1];
+        assert_eq!(tab.selected_text(), "Syllabary renders PDFs fast\nAnother fast pdf page");
+    }
+
+    #[test]
+    fn slash_command_detection_filtering_and_prefix_clear() {
+        let mut t = Tab::new(1, "Untitled".into(), Document::default());
+        assert_eq!(t.slash_query(), None);
+        t.insert("/tab", 0.0);
+        assert_eq!(t.slash_query(), Some((0, "tab".into())));
+        let hits = filter_slash_items("tab");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "table");
+        assert!(t.clear_slash_prefix(1.0));
+        assert_eq!(t.doc.paras[0].string(), "");
+        assert_eq!(t.slash_query(), None);
+    }
+
+    #[test]
+    fn enter_exits_callout_quote_and_code_blocks_to_default_text() {
+        let mut t = Tab::new(1, "Untitled".into(), Document::default());
+        // Simulate a GFM NOTE callout on paragraph 0
+        t.doc.paras[0].fmt.style = 7;
+        t.doc.paras[0].fmt.callout = 1;
+        t.doc.paras[0].fmt.shading = Some([239, 246, 255]);
+        t.doc.paras[0].fmt.left_in = 0.22;
+        t.insert("Important note", 0.0);
+        t.enter(1.0);
+
+        assert_eq!(t.caret, Pos::new(1, 0));
+        let p1 = &t.doc.paras[1];
+        assert_eq!(p1.fmt.style, 0);
+        assert_eq!(p1.fmt.callout, 0);
+        assert_eq!(p1.fmt.shading, None);
+        assert_eq!(p1.fmt.left_in, 0.0);
+
+        // Simulate a Rust Code block on paragraph 1
+        t.doc.paras[1].fmt.style = 10;
+        t.doc.paras[1].fmt.code_lang = crate::syntax::CodeLang::Rust as u8;
+        t.insert("let x = 1;", 2.0);
+        t.enter(3.0);
+
+        let p2 = &t.doc.paras[2];
+        assert_eq!(p2.fmt.style, 0);
+        assert_eq!(p2.fmt.code_lang, 0);
+    }
+
+    #[test]
+    fn anchored_inline_image_joins_moves_with_text_resizes_and_roundtrips() {
+        // Create a tiny 4x4 RGBA PNG in memory
+        let mut png_bytes = Vec::new();
+        let raw = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 120, 220, 255]));
+        raw.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+
+        let mut t = Tab::new(1, "AnchoredTest".into(), Document::default());
+        t.insert("Key diagram point explaining the architecture clearly.", 0.0);
+        t.doc.paras[0].fmt.list = ListKind::Bullet;
+
+        // 1. Insert image while caret is on non-empty bullet point -> automatically joins inline (JoinRight)
+        let img = DocImage::from_file_bytes(1, "diagram.png".into(), &png_bytes, 6.0).unwrap();
+        t.insert_image(img, 1.0);
+        assert_eq!(t.doc.paras[0].fmt.image_id, 1);
+        assert_eq!(t.doc.image(1).unwrap().anchor, crate::doc::ImageAnchor::JoinRight);
+        assert!(t.doc.paras[0].string().contains("Key diagram point"));
+
+        // 2. Layout verifies image & connected text sit side-by-side in lockstep
+        let ctx = egui::Context::default();
+        let book = crate::fonts::FontBook::default();
+        let mut lay1 = None;
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            lay1 = Some(crate::layout::build(&ctx, &t.doc, &book, 1.0, false));
+        });
+        out.textures_delta.clear();
+        let lay1 = lay1.unwrap();
+        assert_eq!(lay1.images.len(), 1);
+        let im1 = &lay1.images[0];
+        let l1 = lay1.lines.iter().find(|l| l.para == 0).expect("text line beside image");
+        assert!(im1.img_rect.min.x > l1.x, "JoinRight image must sit to the right of its text");
+        let y_diff_before = l1.y - im1.full_rect.min.y;
+
+        // 3. Insert paragraphs ABOVE -> both text and anchored image move down in exact lockstep!
+        t.doc.paras.insert(0, crate::doc::Para::new(CharStyle::default(), ParaFmt::default()));
+        t.doc.insert_text(Pos::new(0, 0), "New intro paragraph inserted above the anchored figure.", CharStyle::default());
+        t.doc.paras.insert(1, crate::doc::Para::new(CharStyle::default(), ParaFmt::default()));
+        t.doc.insert_text(Pos::new(1, 0), "Second intro paragraph pushing everything down.", CharStyle::default());
+        assert_eq!(t.doc.image_owner_para(1), Some(2));
+
+        let mut lay2 = None;
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            lay2 = Some(crate::layout::build(&ctx, &t.doc, &book, 1.0, false));
+        });
+        out.textures_delta.clear();
+        let lay2 = lay2.unwrap();
+        let im2 = &lay2.images[0];
+        let l2 = lay2.lines.iter().find(|l| l.para == 2).expect("moved text line");
+        assert!(im2.full_rect.min.y > im1.full_rect.min.y + 20.0, "image moved down with its paragraph");
+        assert!((l2.y - im2.full_rect.min.y - y_diff_before).abs() < 0.5, "relative alignment stayed locked");
+
+        // 4. Switch to JoinLeft via reanchor_image -> image moves to left of paragraph 0
+        let new_owner = t.doc.reanchor_image(1, 0, crate::doc::ImageAnchor::JoinLeft).expect("reanchor");
+        assert_eq!(new_owner, 0);
+        assert_eq!(t.doc.paras[2].fmt.image_id, 0);
+        assert_eq!(t.doc.paras[0].fmt.image_id, 1);
+
+        let mut lay3 = None;
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            lay3 = Some(crate::layout::build(&ctx, &t.doc, &book, 1.0, false));
+        });
+        out.textures_delta.clear();
+        let lay3 = lay3.unwrap();
+        let im3 = &lay3.images[0];
+        let l3 = lay3.lines.iter().find(|l| l.para == 0).expect("text line right of JoinLeft image");
+        assert!(l3.x >= im3.img_rect.max.x, "JoinLeft text must flow cleanly to the right of the image");
+
+        // 5. Detach back to standalone Block preserves all text intact, and JSON roundtrips anchor metadata
+        let json = crate::doc::to_json(&t.doc);
+        let reloaded = crate::doc::from_json(&json).expect("wpx roundtrip");
+        assert_eq!(reloaded.image(1).unwrap().anchor, crate::doc::ImageAnchor::JoinLeft);
+
+        let detached_p = t.doc.detach_image_to_block(1).expect("detach");
+        assert_eq!(detached_p, 1);
+        assert_eq!(t.doc.paras[0].fmt.image_id, 0);
+        assert!(t.doc.paras[0].string().contains("New intro paragraph"));
+        assert_eq!(t.doc.paras[1].fmt.image_id, 1);
+        assert_eq!(t.doc.image(1).unwrap().anchor, crate::doc::ImageAnchor::Block);
     }
 }

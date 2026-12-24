@@ -78,12 +78,13 @@ pub struct FindState {
     pub case: bool,
     pub focus: bool,
     pub show_replace: bool,
+    pub pdf_match_idx: usize,
     cache: Option<FindCache>,
 }
 
 impl Default for FindState {
     fn default() -> Self {
-        Self { query: String::new(), replace: String::new(), mode: FindMode::Containing, case: false, focus: false, show_replace: true, cache: None }
+        Self { query: String::new(), replace: String::new(), mode: FindMode::Containing, case: false, focus: false, show_replace: true, pdf_match_idx: 0, cache: None }
     }
 }
 
@@ -1343,19 +1344,28 @@ fn at_menu_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, query: &m
 
     let mut chosen: Option<Action> = None;
     window("@ Insert Smart Chips & Building Blocks").open(open).show(ctx, |ui| {
-        ui.set_min_width(380.0);
-        let r = ui.add(egui::TextEdit::singleline(query).desired_width(360.0).hint_text("Search @menu (e.g. today, meeting, status, code, checklist)..."));
-        r.request_focus();
+        ui.set_min_width(390.0);
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(query).desired_width(250.0).hint_text("Search @menu (today, status, code…)"));
+            r.request_focus();
+            if ui.small_button("Customize Chips…").on_hover_text("Customize Smart Chip colors, fonts, text style, and icons").clicked() {
+                chosen = Some(Action::OpenSmartChipDesigner(None));
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let q = query.trim().to_lowercase();
+                if let Some((_, _, _, act)) = entries
+                    .iter()
+                    .find(|(_, label, cat, _)| q.is_empty() || label.to_lowercase().contains(&q) || cat.to_lowercase().contains(&q))
+                {
+                    chosen = Some((*act).clone());
+                }
+            }
+        });
         let q = query.trim().to_lowercase();
         let filtered: Vec<_> = entries
             .iter()
             .filter(|(_, label, cat, _)| q.is_empty() || label.to_lowercase().contains(&q) || cat.to_lowercase().contains(&q))
             .collect();
-        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some((_, _, _, act)) = filtered.first() {
-                chosen = Some((*act).clone());
-            }
-        }
         ui.add_space(4.0);
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
             for (ic, label, cat, act) in filtered {
@@ -1838,53 +1848,77 @@ fn confirmations(app: &mut App, ctx: &egui::Context) {
 fn find_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool) {
     let now = ctx.input(|i| i.time);
     let active = app.active;
+    let is_exact_pdf = app.tabs[active].pdf_view.as_ref().is_some_and(|pv| pv.is_exact());
+    let pdf_matches = if is_exact_pdf {
+        app.tabs[active]
+            .pdf_view
+            .as_ref()
+            .map_or_else(Vec::new, |pv| pv.search_blocks(&app.find.query, app.find.case))
+    } else {
+        Vec::new()
+    };
     let rev = app.tabs[active].rev;
-    let matches = app.find.matches(&app.tabs[active].doc, rev);
+    let matches = if is_exact_pdf {
+        Vec::new()
+    } else {
+        app.find.matches(&app.tabs[active].doc, rev)
+    };
     let (sel_a, sel_b) = app.tabs[active].selection();
-    let cur = matches.iter().position(|m| m.0 == sel_a && m.1 == sel_b);
+    let cur = if is_exact_pdf {
+        (!pdf_matches.is_empty()).then_some(app.find.pdf_match_idx.min(pdf_matches.len().saturating_sub(1)))
+    } else {
+        matches.iter().position(|m| m.0 == sel_a && m.1 == sel_b)
+    };
+    let total_hits = if is_exact_pdf { pdf_matches.len() } else { matches.len() };
     let mut next = false;
     let mut prev = false;
     let mut replace_one = false;
     let mut replace_all = false;
-    let title = if app.find.show_replace { "Find and replace" } else { "Find in document" };
+    let title = if app.find.show_replace && !is_exact_pdf { "Find and replace" } else { "Find in document" };
     egui::Window::new(title).id(egui::Id::unique("find-window")).open(open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, vec2(-30.0, 150.0)).show(ctx, |ui| {
         let fs = &mut app.find;
         egui::Grid::new("fr").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
             ui.label("Find");
-            let r = ui.add(egui::TextEdit::singleline(&mut fs.query).desired_width(240.0).hint_text("Find in document"));
+            let r = ui.add(egui::TextEdit::singleline(&mut fs.query).desired_width(240.0).hint_text(if is_exact_pdf { "Find in PDF" } else { "Find in document" }));
             if fs.focus {
                 r.request_focus();
                 fs.focus = false;
             }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                next = true;
+                if ui.input(|i| i.modifiers.shift) {
+                    prev = true;
+                } else {
+                    next = true;
+                }
                 r.request_focus();
             }
             ui.end_row();
-            if fs.show_replace {
+            if fs.show_replace && !is_exact_pdf {
                 ui.label("Replace with");
                 ui.add(egui::TextEdit::singleline(&mut fs.replace).desired_width(240.0));
                 ui.end_row();
             }
-            ui.label("Match");
-            egui::ComboBox::from_id_salt("find-mode").selected_text(fs.mode.label()).width(240.0).show_ui(ui, |ui| {
-                for m in [FindMode::Containing, FindMode::WholeWords, FindMode::StartingWith, FindMode::EndingWith] {
-                    ui.selectable_value(&mut fs.mode, m, m.label());
-                }
-            });
-            ui.end_row();
+            if !is_exact_pdf {
+                ui.label("Match");
+                egui::ComboBox::from_id_salt("find-mode").selected_text(fs.mode.label()).width(240.0).show_ui(ui, |ui| {
+                    for m in [FindMode::Containing, FindMode::WholeWords, FindMode::StartingWith, FindMode::EndingWith] {
+                        ui.selectable_value(&mut fs.mode, m, m.label());
+                    }
+                });
+                ui.end_row();
+            }
             ui.label("");
             ui.checkbox(&mut fs.case, "Match case");
             ui.end_row();
         });
         let status = if fs.query.is_empty() {
             String::new()
-        } else if matches.is_empty() {
+        } else if total_hits == 0 {
             "0 of 0".into()
         } else if let Some(c) = cur {
-            format!("{} of {}", c + 1, matches.len())
+            format!("{} of {}", c + 1, total_hits)
         } else {
-            format!("{} matches", matches.len())
+            format!("{total_hits} matches")
         };
         ui.label(RichText::new(status).weak());
         ui.horizontal(|ui| {
@@ -1894,18 +1928,36 @@ fn find_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool) {
             if ui.button("Next ▶").clicked() {
                 next = true;
             }
-            if fs.show_replace {
+            if fs.show_replace && !is_exact_pdf {
                 if ui.add_enabled(!matches.is_empty(), egui::Button::new("Replace")).clicked() {
                     replace_one = true;
                 }
                 if ui.add_enabled(!matches.is_empty(), egui::Button::new("Replace all")).clicked() {
                     replace_all = true;
                 }
-            } else if ui.small_button("More options…").clicked() {
+            } else if !is_exact_pdf && ui.small_button("More options…").clicked() {
                 fs.show_replace = true;
             }
         });
     });
+    if is_exact_pdf {
+        if pdf_matches.is_empty() {
+            app.find.pdf_match_idx = 0;
+            return;
+        }
+        let len = pdf_matches.len();
+        if app.find.pdf_match_idx >= len {
+            app.find.pdf_match_idx = 0;
+        }
+        if next {
+            app.find.pdf_match_idx = (app.find.pdf_match_idx + 1) % len;
+            app.tabs[active].scroll_to_page = Some(pdf_matches[app.find.pdf_match_idx].page);
+        } else if prev {
+            app.find.pdf_match_idx = (app.find.pdf_match_idx + len - 1) % len;
+            app.tabs[active].scroll_to_page = Some(pdf_matches[app.find.pdf_match_idx].page);
+        }
+        return;
+    }
     if matches.is_empty() {
         return;
     }

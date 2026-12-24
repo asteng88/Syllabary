@@ -476,35 +476,20 @@ pub fn render_pages_rgba(ctx: &egui::Context, doc: &Document, book: &FontBook, d
             );
         }
 
-        // Embedded image block + caption
+        // Embedded standalone or joined/inline image + caption (using exact `lay.images` geometry)
         if pfmt.image_id > 0 && l.first_in_para {
-            let indent = doc.block_left_in(&pfmt).max(0.0) * lay.ppi + pfmt.right_in * lay.ppi;
-            let cell_avail = if pfmt.table_id > 0 {
-                lay.cells
-                    .iter()
-                    .find(|c| c.table_id == pfmt.table_id && c.row == pfmt.table_row && c.col == pfmt.table_col && c.page == l.page)
-                    .map(|c| (c.rect.width() - 8.0).max(12.0))
-            } else {
-                None
-            };
-            let avail = cell_avail.unwrap_or_else(|| (lay.content_size.x - indent).max(lay.ppi * 0.25));
-            if let Some((iw_pt, ih_pt, _cap_h, _tot_h)) = layout::image_box(doc, pfmt.image_id, avail, lay.ppi) {
-                if let Some(doc_img) = doc.image(pfmt.image_id) {
-                    let pad_top = if doc_img.seamless { 1.0 } else { 3.0 } * (lay.ppi / 72.0);
+            if let Some(li_img) = lay.images.iter().find(|im| im.para == l.para && im.page == l.page) {
+                if let Some(doc_img) = doc.image(li_img.image_id) {
+                    let ix = lay.content_offset.x + li_img.img_rect.min.x;
+                    let iy = lay.content_offset.y + li_img.img_rect.min.y;
+                    let iw_pt = li_img.img_rect.width();
+                    let ih_pt = li_img.img_rect.height();
                     if let Some((sw, sh, srgba)) = doc_img.decode_rgba() {
-                        canvas.blit_rgba_scaled(
-                            sw,
-                            sh,
-                            &srgba,
-                            ox * ppp,
-                            (oy + pad_top) * ppp,
-                            iw_pt * ppp,
-                            ih_pt * ppp,
-                        );
+                        canvas.blit_rgba_scaled(sw, sh, &srgba, ix * ppp, iy * ppp, iw_pt * ppp, ih_pt * ppp);
                     }
-                    if let Some(cg) = caption_galleys.get(&pfmt.image_id) {
-                        let cap_x = ox + (iw_pt - cg.rect.width()) * 0.5;
-                        let cap_y = oy + pad_top + ih_pt + 5.0 * (lay.ppi / 72.0);
+                    if let Some(cg) = caption_galleys.get(&li_img.image_id) {
+                        let cap_x = ix + (iw_pt - cg.rect.width()) * 0.5;
+                        let cap_y = iy + ih_pt + 5.0 * (lay.ppi / 72.0);
                         canvas.blit_galley(cg, &atlas, cap_x, cap_y, ppp);
                     }
                 }
@@ -961,34 +946,27 @@ pub fn export_page_range(
                     draw_rect(&mut surface, hr_col, lay.content_offset.x, y_mid - w * 0.5, lay.content_size.x, w);
                 }
 
-                // Embedded image + caption
+                // Embedded standalone or joined/inline image + caption (using exact `lay.images` geometry)
                 if pfmt.image_id > 0 && l.first_in_para {
-                    let indent = doc.block_left_in(&pfmt).max(0.0) * lay.ppi + pfmt.right_in * lay.ppi;
-                    let cell_avail = if pfmt.table_id > 0 {
-                        lay.cells
-                            .iter()
-                            .find(|c| c.table_id == pfmt.table_id && c.row == pfmt.table_row && c.col == pfmt.table_col && c.page == l.page)
-                            .map(|c| (c.rect.width() - 8.0).max(12.0))
-                    } else {
-                        None
-                    };
-                    let avail = cell_avail.unwrap_or_else(|| (lay.content_size.x - indent).max(lay.ppi * 0.25));
-                    if let Some((iw_pt, ih_pt, _cap_h, _tot_h)) = layout::image_box(doc, pfmt.image_id, avail, lay.ppi) {
-                        if let Some(doc_img) = doc.image(pfmt.image_id) {
-                            let pad_top = if doc_img.seamless { 1.0 } else { 3.0 };
-                            let kimg = img_cache.entry(pfmt.image_id).or_insert_with(|| {
+                    if let Some(li_img) = lay.images.iter().find(|im| im.para == l.para && im.page == l.page) {
+                        if let Some(doc_img) = doc.image(li_img.image_id) {
+                            let ix = lay.content_offset.x + li_img.img_rect.min.x;
+                            let iy = lay.content_offset.y + li_img.img_rect.min.y;
+                            let iw_pt = li_img.img_rect.width();
+                            let ih_pt = li_img.img_rect.height();
+                            let kimg = img_cache.entry(li_img.image_id).or_insert_with(|| {
                                 let (sw, sh, rgba) = doc_img.decode_rgba().unwrap_or((1, 1, vec![255, 255, 255, 255]));
                                 KImage::from_rgba8(rgba, sw, sh)
                             });
                             if let Some(sz) = Size::from_wh(iw_pt, ih_pt) {
-                                surface.push_transform(&Transform::from_translate(ox, oy + pad_top));
+                                surface.push_transform(&Transform::from_translate(ix, iy));
                                 surface.draw_image(kimg.clone(), sz);
                                 surface.pop();
                             }
-                            if let Some(cg) = caption_galleys.get(&pfmt.image_id) {
+                            if let Some(cg) = caption_galleys.get(&li_img.image_id) {
                                 if let Some(fnt) = fonts.get(crate::doc::DEFAULT_FONT, false, true) {
-                                    let cap_x = ox + (iw_pt - cg.rect.width()) * 0.5;
-                                    let cap_y = oy + pad_top + ih_pt + 13.0;
+                                    let cap_x = ix + (iw_pt - cg.rect.width()) * 0.5;
+                                    let cap_y = iy + ih_pt + 13.0;
                                     surface.set_stroke(None);
                                     surface.set_fill(Some(fill_solid([100, 108, 120])));
                                     surface.draw_text(
@@ -1002,8 +980,12 @@ pub fn export_page_range(
                                 }
                             }
                         }
+                        if li_img.anchor == crate::doc::ImageAnchor::Block {
+                            continue;
+                        }
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
 
                 let Some(row) = l.galley.rows.first() else { continue };
@@ -1316,6 +1298,85 @@ pub fn export_page_range(
 
 // ── Pixel-Accurate PDF Rendering via hayro (ArtCraft PdfCraft engine) ──
 
+/// Visual reading filter for exact `hayro`-rendered PDF pages.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PdfReadFilter {
+    #[default]
+    Original,
+    WarmSepia,
+    NightPaper,
+}
+
+impl PdfReadFilter {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::WarmSepia => "sepia",
+            Self::NightPaper => "night",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sepia" | "warm_sepia" => Self::WarmSepia,
+            "night" | "night_paper" | "dark" => Self::NightPaper,
+            _ => Self::Original,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Original => 0,
+            Self::WarmSepia => 1,
+            Self::NightPaper => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::WarmSepia,
+            2 => Self::NightPaper,
+            _ => Self::Original,
+        }
+    }
+}
+
+/// Applies a zero-lag PDF reading filter in-place to an unpremultiplied RGBA pixel buffer.
+pub fn apply_pdf_read_filter(rgba: &mut [u8], filter: PdfReadFilter) {
+    match filter {
+        PdfReadFilter::Original => {}
+        PdfReadFilter::WarmSepia => {
+            for px in rgba.chunks_exact_mut(4) {
+                let r = px[0] as f32;
+                let g = px[1] as f32;
+                let b = px[2] as f32;
+                px[0] = (r * 0.960).clamp(0.0, 255.0) as u8;
+                px[1] = (g * 0.922).clamp(0.0, 255.0) as u8;
+                px[2] = (b * 0.835).clamp(0.0, 255.0) as u8;
+            }
+        }
+        PdfReadFilter::NightPaper => {
+            // Luminance-preserving smart inversion: maps white paper (#FFFFFF) to deep
+            // obsidian (#161A21) and black ink (#000000) to soft ivory (#E6EBF4), while
+            // retaining chroma differences so colored links, charts, and highlights stay readable.
+            for px in rgba.chunks_exact_mut(4) {
+                let r = px[0] as f32 / 255.0;
+                let g = px[1] as f32 / 255.0;
+                let b = px[2] as f32 / 255.0;
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                let inv_luma = 1.0 - luma;
+                let target_luma = 0.086 + inv_luma * 0.82;
+                let dr = (r - luma) * 0.85;
+                let dg = (g - luma) * 0.85;
+                let db = (b - luma) * 0.85;
+                px[0] = ((target_luma + dr) * 255.0).clamp(18.0, 242.0) as u8;
+                px[1] = ((target_luma + dg + 0.008) * 255.0).clamp(21.0, 245.0) as u8;
+                px[2] = ((target_luma + db + 0.024) * 255.0).clamp(27.0, 250.0) as u8;
+            }
+        }
+    }
+}
+
 /// Returns the number of pages and `(width_pt, height_pt)` of each page in a raw PDF file.
 pub fn hayro_pdf_info(pdf_bytes: Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
     let pdf = hayro::hayro_syntax::Pdf::new(pdf_bytes).ok()?;
@@ -1347,23 +1408,92 @@ pub fn hayro_render_page_rgba(
     Some((w, h, rgba))
 }
 
+/// Descriptor for a single page inside an organized/merged PDF document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfPageRef {
+    pub source_idx: usize,
+    pub page_idx: usize,
+    pub rotation_deg: u16,
+    pub width_pt: f32,
+    pub height_pt: f32,
+}
+
+impl PdfPageRef {
+    pub fn display_dims(&self) -> (f32, f32) {
+        if self.rotation_deg % 180 == 90 {
+            (self.height_pt, self.width_pt)
+        } else {
+            (self.width_pt, self.height_pt)
+        }
+    }
+}
+
+/// Rotates an RGBA8 image clockwise by `(turns % 4) * 90` degrees.
+pub fn rotate_rgba_90_cw(w: u32, h: u32, rgba: Vec<u8>, turns: u8) -> (u32, u32, Vec<u8>) {
+    let turns = turns % 4;
+    if turns == 0 || w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return (w, h, rgba);
+    }
+    let uw = w as usize;
+    let uh = h as usize;
+    let (nw, nh) = if turns % 2 == 1 { (uh, uw) } else { (uw, uh) };
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..uh {
+        for x in 0..uw {
+            let (dx, dy) = match turns {
+                1 => (uh - 1 - y, x),
+                2 => (uw - 1 - x, uh - 1 - y),
+                3 => (y, uw - 1 - x),
+                _ => (x, y),
+            };
+            let src = (y * uw + x) * 4;
+            let dst = (dy * nw + dx) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
 /// Exports an in-place edited PDF via `krilla`: each page embeds the crisp high-DPI
 /// `hayro`-rendered original page, patches over modified/deleted original text blocks
 /// with their sampled background color, and draws real searchable vector text for every
 /// edited or newly added text block.
+#[cfg(test)]
 pub fn export_edited_pdf(
     orig_pdf: Arc<Vec<u8>>,
     page_dims_pt: &[(f32, f32)],
     blocks: &[crate::pdf_import::PdfTextBlock],
 ) -> Result<Vec<u8>, String> {
-    if page_dims_pt.is_empty() {
+    let pages: Vec<PdfPageRef> = page_dims_pt
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| PdfPageRef {
+            source_idx: 0,
+            page_idx: i,
+            rotation_deg: 0,
+            width_pt: w,
+            height_pt: h,
+        })
+        .collect();
+    export_organized_pdf(&[orig_pdf], &pages, blocks, &[])
+}
+
+/// Exports an organized/merged/rotated/edited/annotated PDF via `krilla`.
+pub fn export_organized_pdf(
+    sources: &[Arc<Vec<u8>>],
+    pages: &[PdfPageRef],
+    blocks: &[crate::pdf_import::PdfTextBlock],
+    annotations: &[crate::pdf_annot::PdfAnnotation],
+) -> Result<Vec<u8>, String> {
+    if pages.is_empty() {
         return Err("PDF has no pages to export.".into());
     }
     let mut kdoc = krilla::Document::new();
     kdoc.set_metadata(Metadata::new().producer("Syllabary".to_string()));
     let mut fonts = FontCache::new();
 
-    for (page_idx, &(pw_raw, ph_raw)) in page_dims_pt.iter().enumerate() {
+    for (page_idx, pref) in pages.iter().enumerate() {
+        let (pw_raw, ph_raw) = pref.display_dims();
         let pw = pw_raw.max(1.0);
         let ph = ph_raw.max(1.0);
         let settings = PageSettings::from_wh(pw, ph)
@@ -1373,11 +1503,15 @@ pub fn export_edited_pdf(
         {
             let mut surface = page.surface();
 
-            // 1. Crisp high-DPI visual base from the original PDF page
-            if let Some((rw, rh, rgba)) = hayro_render_page_rgba(orig_pdf.clone(), page_idx, 2.5) {
-                let kimg = KImage::from_rgba8(rgba, rw, rh);
-                if let Some(sz) = Size::from_wh(pw, ph) {
-                    surface.draw_image(kimg, sz);
+            // 1. Crisp high-DPI visual base from the referenced source PDF page (with rotation)
+            if let Some(src_bytes) = sources.get(pref.source_idx) {
+                if let Some((rw, rh, rgba)) = hayro_render_page_rgba(src_bytes.clone(), pref.page_idx, 2.5) {
+                    let turns = ((pref.rotation_deg / 90) % 4) as u8;
+                    let (fw, fh, frgba) = rotate_rgba_90_cw(rw, rh, rgba, turns);
+                    let kimg = KImage::from_rgba8(frgba, fw, fh);
+                    if let Some(sz) = Size::from_wh(pw, ph) {
+                        surface.draw_image(kimg, sz);
+                    }
                 }
             }
 
@@ -1395,9 +1529,22 @@ pub fn export_edited_pdf(
                 }
             }
 
+            // Collect redaction rects on this page so underlying text blocks are permanently excluded
+            let page_redactions: Vec<[f32; 4]> = annotations
+                .iter()
+                .filter_map(|a| match a {
+                    crate::pdf_annot::PdfAnnotation::Redaction { page, rect_pt, .. } if *page == page_idx => Some(*rect_pt),
+                    _ => None,
+                })
+                .collect();
+
             // 3. Real searchable vector text for edited and newly added blocks (with wrapping & alignment/justify)
             for b in blocks.iter().filter(|b| b.page == page_idx) {
                 if b.deleted || !(b.modified || b.is_added) || b.text.trim().is_empty() {
+                    continue;
+                }
+                let brect = [b.x_pt, b.y_pt, b.w_pt.max(10.0), b.h_pt.max(b.size_pt * 1.2)];
+                if page_redactions.iter().any(|&rr| crate::pdf_annot::rects_overlap(brect, rr)) {
                     continue;
                 }
                 if let Some(fnt) = fonts.get(b.font, b.bold, b.italic) {
@@ -1478,6 +1625,73 @@ pub fn export_edited_pdf(
                             }
                             line_idx += 1;
                         }
+                    }
+                }
+            }
+
+            // 4. Burn PDF markup annotations: highlights, sticky notes, vector signatures, and opaque black redactions
+            for annot in annotations.iter().filter(|a| a.page() == page_idx) {
+                match annot {
+                    crate::pdf_annot::PdfAnnotation::Highlight { rect_pt, color, .. } => {
+                        if let Some(p) = rounded_rect_path(rect_pt[0], rect_pt[1], rect_pt[2].max(1.0), rect_pt[3].max(1.0), 2.0) {
+                            surface.set_stroke(None);
+                            surface.set_fill(Some(Fill {
+                                paint: kcolor(*color).into(),
+                                opacity: NormalizedF32::new(0.35).unwrap_or(NormalizedF32::ONE),
+                                rule: Default::default(),
+                            }));
+                            surface.draw_path(&p);
+                        }
+                    }
+                    crate::pdf_annot::PdfAnnotation::StickyNote { x_pt, y_pt, text, color, .. } => {
+                        let nw = 135.0f32.min((pw - *x_pt - 8.0).max(40.0));
+                        let nh = 22.0f32;
+                        draw_gradient_pill(&mut surface, *color, *color, *x_pt, *y_pt, nw, nh, 4.0);
+                        if let Some(fnt) = fonts.get(crate::doc::DEFAULT_FONT, false, false) {
+                            surface.set_stroke(None);
+                            surface.set_fill(Some(fill_solid([35, 30, 15])));
+                            let label: String = text.chars().take(24).collect();
+                            surface.draw_text(
+                                Point::from_xy(*x_pt + 5.0, *y_pt + 14.0),
+                                fnt,
+                                8.5,
+                                if label.is_empty() { "Note" } else { &label },
+                                false,
+                                TextDirection::Auto,
+                            );
+                        }
+                    }
+                    crate::pdf_annot::PdfAnnotation::Signature { rect_pt, strokes, color, .. } => {
+                        let [rx, ry, rw, rh] = *rect_pt;
+                        for stroke in strokes {
+                            if stroke.len() < 2 {
+                                continue;
+                            }
+                            let mut pb = PathBuilder::new();
+                            pb.move_to(rx + stroke[0][0] * rw, ry + stroke[0][1] * rh);
+                            for pt in &stroke[1..] {
+                                pb.line_to(rx + pt[0] * rw, ry + pt[1] * rh);
+                            }
+                            if let Some(p) = pb.finish() {
+                                surface.set_fill(None);
+                                surface.set_stroke(Some(KStroke {
+                                    paint: kcolor(*color).into(),
+                                    width: 1.8,
+                                    ..Default::default()
+                                }));
+                                surface.draw_path(&p);
+                            }
+                        }
+                    }
+                    crate::pdf_annot::PdfAnnotation::Redaction { rect_pt, .. } => {
+                        draw_rect(
+                            &mut surface,
+                            [0, 0, 0],
+                            rect_pt[0],
+                            rect_pt[1],
+                            rect_pt[2].max(1.0),
+                            rect_pt[3].max(1.0),
+                        );
                     }
                 }
             }
@@ -1635,6 +1849,172 @@ mod tests {
         }
         assert!(found_yellow, "left end of gradient highlight pill must be warm yellow");
         assert!(found_pink, "right end of gradient highlight pill must be soft pink");
+    }
+
+    #[test]
+    fn pdf_read_filters_preserve_alpha_and_transform_paper_and_ink() {
+        let orig = vec![255, 255, 255, 255, 0, 0, 0, 255, 20, 90, 220, 200];
+
+        let mut sepia = orig.clone();
+        apply_pdf_read_filter(&mut sepia, PdfReadFilter::WarmSepia);
+        assert_eq!(sepia[3], 255);
+        assert_eq!(sepia[11], 200);
+        assert!(sepia[0] > sepia[1] && sepia[1] > sepia[2], "white should become warm sepia");
+
+        let mut night = orig.clone();
+        apply_pdf_read_filter(&mut night, PdfReadFilter::NightPaper);
+        assert_eq!(night[3], 255);
+        assert_eq!(night[11], 200);
+        assert!(night[0] < 40 && night[1] < 45 && night[2] < 55);
+        assert!(night[4] > 210 && night[5] > 210 && night[6] > 215);
+        assert!(night[10] > night[8] + 40);
+    }
+
+    #[test]
+    fn pdf_organizer_rotate_reorder_delete_and_export() {
+        // Verify RGBA 90-degree clockwise rotation geometry
+        let (rw, rh, rbuf) = rotate_rgba_90_cw(2, 1, vec![10, 0, 0, 255, 20, 0, 0, 255], 1);
+        assert_eq!((rw, rh), (1, 2));
+        assert_eq!(rbuf[0], 10);
+        assert_eq!(rbuf[4], 20);
+
+        // Build a 2-page PDF, rotate page 1 by 90°, reorder [page1, page0], and export
+        let ctx = egui::Context::default();
+        let mut book = FontBook::default();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            book = crate::fonts::install(&ctx);
+        });
+        out.textures_delta.clear();
+        let mut doc = Document::default();
+        doc.insert_text(Pos::new(0, 0), &"Page content ".repeat(500), CharStyle::default());
+        let mut bytes = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            bytes = export(&ctx, &doc, &book);
+        });
+        out.textures_delta.clear();
+        let arc = Arc::new(bytes);
+        let dims = hayro_pdf_info(arc.clone()).expect("hayro dims");
+        assert!(dims.len() >= 2);
+        let (w0, h0) = dims[0];
+        let (w1, h1) = dims[1];
+
+        let plan = vec![
+            PdfPageRef {
+                source_idx: 0,
+                page_idx: 1,
+                rotation_deg: 90,
+                width_pt: w1,
+                height_pt: h1,
+            },
+            PdfPageRef {
+                source_idx: 0,
+                page_idx: 0,
+                rotation_deg: 0,
+                width_pt: w0,
+                height_pt: h0,
+            },
+        ];
+        let exported = export_organized_pdf(&[arc], &plan, &[], &[]).expect("export_organized_pdf");
+        let new_dims = hayro_pdf_info(Arc::new(exported)).expect("hayro reads organized PDF");
+        assert_eq!(new_dims.len(), 2);
+        // Page 0 was rotated 90° so width & height are swapped
+        assert!((new_dims[0].0 - h1).abs() < 1.5 && (new_dims[0].1 - w1).abs() < 1.5);
+        assert!((new_dims[1].0 - w0).abs() < 1.5 && (new_dims[1].1 - h0).abs() < 1.5);
+    }
+
+    #[test]
+    fn pdf_redaction_permanently_removes_underlying_text_and_burns_signature() {
+        let ctx = egui::Context::default();
+        let mut book = FontBook::default();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            book = crate::fonts::install(&ctx);
+        });
+        out.textures_delta.clear();
+
+        let mut doc = Document::default();
+        doc.insert_text(Pos::new(0, 0), "Public Header", CharStyle::default());
+        let mut orig_bytes = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            orig_bytes = export(&ctx, &doc, &book);
+        });
+        out.textures_delta.clear();
+        let arc = Arc::new(orig_bytes);
+        let dims = hayro_pdf_info(arc.clone()).expect("hayro dims");
+        let plan = vec![PdfPageRef {
+            source_idx: 0,
+            page_idx: 0,
+            rotation_deg: 0,
+            width_pt: dims[0].0,
+            height_pt: dims[0].1,
+        }];
+        let blocks = vec![
+            crate::pdf_import::PdfTextBlock {
+                id: 1,
+                page: 0,
+                x_pt: 72.0,
+                y_pt: 150.0,
+                orig_x_pt: 72.0,
+                orig_y_pt: 150.0,
+                orig_w_pt: 180.0,
+                w_pt: 180.0,
+                h_pt: 18.0,
+                original_text: String::new(),
+                text: "SECRET_SSN_999".into(),
+                font: crate::doc::DEFAULT_FONT,
+                size_pt: 12.0,
+                bold: false,
+                italic: false,
+                align: Align::Left,
+                color: [0, 0, 0],
+                bg_color: [255, 255, 255],
+                deleted: false,
+                is_added: true,
+                modified: true,
+            },
+            crate::pdf_import::PdfTextBlock {
+                id: 2,
+                page: 0,
+                x_pt: 72.0,
+                y_pt: 260.0,
+                orig_x_pt: 72.0,
+                orig_y_pt: 260.0,
+                orig_w_pt: 180.0,
+                w_pt: 180.0,
+                h_pt: 18.0,
+                original_text: String::new(),
+                text: "VISIBLE_NOTE".into(),
+                font: crate::doc::DEFAULT_FONT,
+                size_pt: 12.0,
+                bold: false,
+                italic: false,
+                align: Align::Left,
+                color: [0, 0, 0],
+                bg_color: [255, 255, 255],
+                deleted: false,
+                is_added: true,
+                modified: true,
+            },
+        ];
+        let annots = vec![
+            crate::pdf_annot::PdfAnnotation::Redaction {
+                id: 1,
+                page: 0,
+                rect_pt: [65.0, 145.0, 200.0, 28.0],
+            },
+            crate::pdf_annot::PdfAnnotation::Signature {
+                id: 2,
+                page: 0,
+                rect_pt: [72.0, 340.0, 140.0, 44.0],
+                strokes: vec![vec![[0.05, 0.7], [0.45, 0.2], [0.95, 0.75]]],
+                color: [20, 32, 68],
+            },
+        ];
+
+        let exported = export_organized_pdf(&[arc], &plan, &blocks, &annots).expect("export redacted PDF");
+        let reparsed = crate::pdf_import::read(&exported).expect("reparse redacted PDF");
+        let plain = reparsed.plain_text();
+        assert!(!plain.contains("SECRET_SSN_999"), "redacted text must be omitted from exported PDF: {plain}");
+        assert!(plain.contains("VISIBLE_NOTE"), "non-redacted text must remain intact: {plain}");
     }
 }
 

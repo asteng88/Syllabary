@@ -80,6 +80,25 @@ pub enum Action {
     Draft(bool),
     ToggleDark,
     SetTheme(modernrust::ThemePreset),
+    SetPdfFilter(crate::pdf::PdfReadFilter),
+    PdfMerge,
+    PdfExtractSelected,
+    SetPdfAnnotTool(crate::pdf_annot::PdfAnnotTool),
+    OpenSignaturePad,
+    ClearPdfAnnotations,
+    ToggleTwoPageSpread,
+    ToggleFocusMode,
+    ToggleSplitView,
+    SwapSplitPanes,
+    CloseSplitView,
+    MoveSection { para: usize, up: bool },
+    OpenAnalytics,
+    OpenCompare,
+    OpenTemplates(usize),
+    OpenClipboardHistory,
+    OpenFootnotesCitations(usize),
+    ToggleMarkdownSource,
+    OpenSmartChipDesigner(Option<&'static str>),
     OpenDepManager,
     CheckForUpdates,
     PageBreak,
@@ -188,6 +207,12 @@ pub struct Config {
     pub theme_id: String,
     pub smart_justify: bool,
     pub duotone_icons: bool,
+    pub pdf_filter: String,
+    pub two_page_spread: bool,
+    pub focus_mode: bool,
+    pub word_goal: u32,
+    #[serde(default)]
+    pub chip_styles: Vec<crate::smart_chip::SmartChipStyle>,
 }
 
 impl Default for Config {
@@ -213,6 +238,11 @@ impl Default for Config {
             theme_id: modernrust::ThemePreset::FluentLight.id().to_string(),
             smart_justify: true,
             duotone_icons: true,
+            pdf_filter: "original".into(),
+            two_page_spread: false,
+            focus_mode: false,
+            word_goal: 0,
+            chip_styles: Vec::new(),
         }
     }
 }
@@ -357,6 +387,23 @@ pub struct App {
     pub doc_load_queue: Vec<PathBuf>,
     pub splash: crate::splash::SplashState,
     pub dep_mgr: crate::deps::DepManagerState,
+    pub sig_pad: crate::pdf_annot::SignaturePadState,
+    pub split_tab: Option<usize>,
+    pub split_ratio: f32,
+    pub split_sync_scroll: bool,
+    split_last_primary_frac: f32,
+    slash_sel: usize,
+    slash_dismissed_pos: Option<(usize, usize)>,
+    pub analytics: crate::analytics::AnalyticsState,
+    pub compare: crate::diff::CompareState,
+    pub templates: crate::templates::TemplatesState,
+    pub clip_ring: crate::writing_tools::ClipboardRing,
+    pub fn_cit: crate::writing_tools::FootnotesCitationsState,
+    pub chip_designer: crate::smart_chip::SmartChipDesignerState,
+    pub md_source_open: bool,
+    md_source_buf: String,
+    md_source_synced_rev: u64,
+    md_source_tab_id: u64,
 }
 
 impl App {
@@ -445,6 +492,23 @@ impl App {
             doc_load_queue: Vec::new(),
             splash: crate::splash::SplashState::new(show_splash),
             dep_mgr: crate::deps::DepManagerState::default(),
+            sig_pad: crate::pdf_annot::SignaturePadState::default(),
+            split_tab: None,
+            split_ratio: 0.5,
+            split_sync_scroll: false,
+            split_last_primary_frac: 0.0,
+            slash_sel: 0,
+            slash_dismissed_pos: None,
+            analytics: crate::analytics::AnalyticsState::default(),
+            compare: crate::diff::CompareState::default(),
+            templates: crate::templates::TemplatesState::default(),
+            clip_ring: crate::writing_tools::ClipboardRing::default(),
+            fn_cit: crate::writing_tools::FootnotesCitationsState::default(),
+            chip_designer: crate::smart_chip::SmartChipDesignerState::default(),
+            md_source_open: false,
+            md_source_buf: String::new(),
+            md_source_synced_rev: 0,
+            md_source_tab_id: 0,
         };
         crate::updater::cleanup_old_executable_backup();
         if app.screenshot.is_none()
@@ -1034,10 +1098,11 @@ impl App {
             let exact_res = self.tabs[idx].pdf_view.as_ref().and_then(|pv| {
                 if pv.is_exact() {
                     if pv.has_edits() {
-                        Some(crate::pdf::export_edited_pdf(
-                            pv.bytes.clone(),
-                            &pv.page_dims_pt,
+                        Some(crate::pdf::export_organized_pdf(
+                            &pv.sources(),
+                            &pv.page_order,
                             &pv.blocks,
+                            &pv.annotations,
                         ))
                     } else {
                         Some(Ok((*pv.bytes).clone()))
@@ -1094,7 +1159,7 @@ impl App {
         };
         let bytes = if let Some(pv) = t.pdf_view.as_ref().filter(|pv| pv.is_exact()) {
             if pv.has_edits() {
-                match crate::pdf::export_edited_pdf(pv.bytes.clone(), &pv.page_dims_pt, &pv.blocks) {
+                match crate::pdf::export_organized_pdf(&pv.sources(), &pv.page_order, &pv.blocks, &pv.annotations) {
                     Ok(b) => b,
                     Err(e) => {
                         self.toast(format!("Couldn't export PDF: {e}"));
@@ -1169,6 +1234,30 @@ impl App {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.split_tab = Self::adjust_split_on_close(self.split_tab, idx, self.tabs.len());
+    }
+
+    /// Updates `split_tab` when tab `closed_idx` is removed leaving `new_len` tabs.
+    pub fn adjust_split_on_close(split_tab: Option<usize>, closed_idx: usize, new_len: usize) -> Option<usize> {
+        let st = split_tab?;
+        if st == closed_idx || new_len == 0 {
+            None
+        } else if closed_idx < st {
+            Some((st - 1).min(new_len - 1))
+        } else if st >= new_len {
+            None
+        } else {
+            Some(st)
+        }
+    }
+
+    /// Maps a vertical scroll offset from a source pane proportionally onto a destination pane.
+    pub fn sync_scroll_offset(src_y: f32, src_max: f32, dst_max: f32) -> f32 {
+        if src_max <= 1.0 || dst_max <= 1.0 {
+            return 0.0;
+        }
+        let frac = (src_y / src_max).clamp(0.0, 1.0);
+        (frac * dst_max).clamp(0.0, dst_max)
     }
 
     pub fn save_then_close(&mut self, idx: usize) {
@@ -1396,43 +1485,15 @@ impl App {
     }
 
     fn insert_smart_chip(&mut self, kind: &str, now: f64) {
-        let today = chrono::Local::now();
-        let (label, bg, fg): (String, [u8; 3], [u8; 3]) = match kind {
-            "today" => (format!(" 📅 {} ", today.format("%b %-d, %Y")), [219, 234, 254], [30, 64, 175]),
-            "tomorrow" => {
-                let tmr = today + chrono::Duration::days(1);
-                (format!(" 📅 {} ", tmr.format("%b %-d, %Y")), [219, 234, 254], [30, 64, 175])
-            }
-            "yesterday" => {
-                let yst = today - chrono::Duration::days(1);
-                (format!(" 📅 {} ", yst.format("%b %-d, %Y")), [229, 231, 235], [55, 65, 81])
-            }
-            "status_not_started" => (" ⚪ Not started ▾ ".into(), [229, 231, 235], [55, 65, 81]),
-            "status_in_progress" => (" 🔵 In progress ▾ ".into(), [191, 219, 254], [29, 78, 216]),
-            "status_review" => (" 🟡 Under review ▾ ".into(), [254, 240, 138], [161, 98, 7]),
-            "status_approved" => (" 🟢 Approved ▾ ".into(), [187, 247, 208], [21, 128, 61]),
-            "priority_low" => (" ▫ Low priority ▾ ".into(), [229, 231, 235], [55, 65, 81]),
-            "priority_med" => (" ▪ Medium priority ▾ ".into(), [254, 215, 170], [194, 65, 12]),
-            "priority_high" => (" 🔥 High priority ▾ ".into(), [251, 207, 232], [185, 28, 28]),
-            "person" => {
-                let author = if self.tab_ref().doc.info.author.is_empty() { "Team Member".to_string() } else { self.tab_ref().doc.info.author.clone() };
-                (format!(" 👤 @{author} "), [221, 214, 254], [91, 33, 182])
-            }
-            "timer" => (" ⏱ 25:00 Focus ".into(), [229, 231, 235], [31, 41, 55]),
-            _ => (format!(" @{kind} "), [229, 231, 235], [31, 41, 55]),
-        };
+        let style_cfg = crate::smart_chip::resolve_style(&self.cfg.chip_styles, kind);
+        let author = self.tab_ref().doc.info.author.clone();
         let t = self.tab();
         t.checkpoint(EditKind::Other, now);
         t.delete_selection();
-        let base = t.typing_style();
-        let chip_style = CharStyle {
-            font: 1, // Arial / clean sans for Google Docs chip look
-            size: (base.size - 0.5).max(9.0),
-            bold: true,
-            color: fg,
-            highlight: Some(bg),
-            ..base
-        };
+        let mut base = t.typing_style();
+        base.chip_id = 0;
+        let (label, mut chip_style) = crate::smart_chip::build_chip_text_and_style(kind, &style_cfg, &author, base);
+        chip_style.chip_id = t.doc.next_chip_id();
         let pos = t.doc.insert_text(t.caret, &label, chip_style);
         let pos = t.doc.insert_text(pos, " ", base);
         t.set_caret(pos, false);
@@ -1701,6 +1762,7 @@ impl App {
                             t.delete_selection();
                             t.changed();
                         }
+                        self.clip_ring.record(c.0.clone(), Some(c.clone()));
                         self.clip = Some(c);
                     }
                 }
@@ -1773,6 +1835,224 @@ impl App {
                     self.fonts_rev = self.fonts_rev.wrapping_add(1);
                     ctx.request_repaint();
                     self.save_config();
+                }
+                Action::SetPdfFilter(flt) => {
+                    self.cfg.pdf_filter = flt.id().to_string();
+                    ctx.request_repaint();
+                    self.save_config();
+                }
+                Action::PdfMerge => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PDF document", &["pdf"])
+                        .pick_file()
+                    {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let res = self
+                                    .tab()
+                                    .pdf_view
+                                    .as_mut()
+                                    .map(|pv| pv.merge_pdf_bytes(std::sync::Arc::new(bytes)));
+                                match res {
+                                    Some(Ok(n)) => {
+                                        self.tab().dirty = true;
+                                        self.toast(format!("Merged {n} page(s) from {}", path.display()));
+                                    }
+                                    Some(Err(e)) => self.toast(format!("Couldn't merge PDF: {e}")),
+                                    None => {}
+                                }
+                            }
+                            Err(e) => self.toast(format!("Couldn't read PDF: {e}")),
+                        }
+                    }
+                }
+                Action::PdfExtractSelected => {
+                    let extract_data = {
+                        let t = self.tab_ref();
+                        let cur_page = t.current_page;
+                        t.pdf_view.as_ref().and_then(|pv| {
+                            if !pv.is_exact() || pv.page_order.is_empty() {
+                                return None;
+                            }
+                            let indices: Vec<usize> = if pv.selected_pages.is_empty() {
+                                vec![cur_page.min(pv.page_order.len() - 1)]
+                            } else {
+                                pv.selected_pages
+                                    .iter()
+                                    .copied()
+                                    .filter(|&i| i < pv.page_order.len())
+                                    .collect()
+                            };
+                            let mut pages = Vec::with_capacity(indices.len());
+                            let mut blocks = Vec::new();
+                            let mut annots = Vec::new();
+                            for (new_idx, old_idx) in indices.iter().copied().enumerate() {
+                                pages.push(pv.page_order[old_idx].clone());
+                                for b in pv.blocks.iter().filter(|b| b.page == old_idx) {
+                                    let mut nb = b.clone();
+                                    nb.page = new_idx;
+                                    blocks.push(nb);
+                                }
+                                for a in pv.annotations.iter().filter(|a| a.page() == old_idx) {
+                                    let mut na = a.clone();
+                                    na.set_page(new_idx);
+                                    annots.push(na);
+                                }
+                            }
+                            Some((pv.sources(), pages, blocks, annots, t.name.clone()))
+                        })
+                    };
+                    if let Some((sources, pages, blocks, annots, name)) = extract_data {
+                        let base = name.split('.').next().unwrap_or("Document");
+                        let n = pages.len();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(format!("{base}_extracted.pdf"))
+                            .add_filter("PDF document", &["pdf"])
+                            .save_file()
+                        {
+                            match crate::pdf::export_organized_pdf(&sources, &pages, &blocks, &annots) {
+                                Ok(bytes) => match std::fs::write(&path, bytes) {
+                                    Ok(()) => self.toast(format!("Extracted {n} page(s) to {}", path.display())),
+                                    Err(e) => self.toast(format!("Couldn't write extracted PDF: {e}")),
+                                },
+                                Err(e) => self.toast(format!("Couldn't extract pages: {e}")),
+                            }
+                        }
+                    }
+                }
+                Action::SetPdfAnnotTool(tool) => {
+                    if let Some(pv) = self.tab().pdf_view.as_mut() {
+                        pv.annot_tool = if pv.annot_tool == tool {
+                            crate::pdf_annot::PdfAnnotTool::None
+                        } else {
+                            tool
+                        };
+                    }
+                }
+                Action::OpenSignaturePad => {
+                    self.sig_pad.open_pad();
+                }
+                Action::ClearPdfAnnotations => {
+                    let had = self
+                        .tab()
+                        .pdf_view
+                        .as_mut()
+                        .is_some_and(|pv| {
+                            let h = !pv.annotations.is_empty();
+                            pv.annotations.clear();
+                            pv.selected_annot = None;
+                            h
+                        });
+                    if had {
+                        self.tab().dirty = true;
+                        self.toast("Cleared all PDF annotations".into());
+                    }
+                }
+                Action::ToggleTwoPageSpread => {
+                    self.cfg.two_page_spread = !self.cfg.two_page_spread;
+                    self.save_config();
+                    self.toast(if self.cfg.two_page_spread {
+                        "Two-page book spread enabled".into()
+                    } else {
+                        "Single-page layout enabled".into()
+                    });
+                }
+                Action::ToggleFocusMode => {
+                    self.cfg.focus_mode = !self.cfg.focus_mode;
+                    self.save_config();
+                    if self.cfg.focus_mode {
+                        self.tab().scroll_to_caret = true;
+                    }
+                    self.toast(if self.cfg.focus_mode {
+                        "Typewriter Focus Mode enabled (Ctrl+Shift+T)".into()
+                    } else {
+                        "Typewriter Focus Mode off".into()
+                    });
+                }
+                Action::ToggleSplitView => {
+                    if self.split_tab.is_some() {
+                        self.split_tab = None;
+                        self.toast("Split View closed".into());
+                    } else {
+                        if self.tabs.len() < 2 {
+                            let prev = self.active;
+                            self.new_doc();
+                            let note_idx = self.active;
+                            self.active = prev;
+                            self.split_tab = Some(note_idx);
+                        } else {
+                            let other = (0..self.tabs.len()).find(|&i| i != self.active).unwrap_or(0);
+                            self.split_tab = Some(other);
+                        }
+                        self.toast("Side-by-Side Split View opened".into());
+                    }
+                }
+                Action::SwapSplitPanes => {
+                    if let Some(sec) = self.split_tab {
+                        if sec < self.tabs.len() && sec != self.active {
+                            let old_active = self.active;
+                            self.active = sec;
+                            self.split_tab = Some(old_active);
+                        }
+                    }
+                }
+                Action::CloseSplitView => {
+                    self.split_tab = None;
+                }
+                Action::MoveSection { para, up } => {
+                    let moved = {
+                        let t = self.tab();
+                        t.checkpoint(EditKind::Other, now);
+                        let res = t.doc.move_section(para, up);
+                        if let Some(new_p) = res {
+                            t.caret = Pos::new(new_p, 0);
+                            t.anchor = t.caret;
+                            t.scroll_to_caret = true;
+                            t.changed();
+                        }
+                        res
+                    };
+                    if moved.is_some() {
+                        self.toast(if up { "Moved section up".into() } else { "Moved section down".into() });
+                    }
+                }
+                Action::OpenAnalytics => {
+                    self.analytics.open = true;
+                }
+                Action::OpenCompare => {
+                    if self.compare.target_tab == self.active || self.compare.target_tab >= self.tabs.len() {
+                        self.compare.target_tab = (0..self.tabs.len()).find(|&i| i != self.active).unwrap_or(0);
+                    }
+                    self.compare.open = true;
+                }
+                Action::OpenTemplates(tab_idx) => {
+                    self.templates.tab = tab_idx;
+                    self.templates.open = true;
+                }
+                Action::OpenClipboardHistory => {
+                    self.clip_ring.open = true;
+                }
+                Action::OpenFootnotesCitations(tab_idx) => {
+                    self.fn_cit.tab = tab_idx;
+                    self.fn_cit.open = true;
+                }
+                Action::ToggleMarkdownSource => {
+                    self.md_source_open = !self.md_source_open;
+                    if self.md_source_open {
+                        let (buf, rev, id) = {
+                            let t = self.tab_ref();
+                            (crate::markdown::to_markdown(&t.doc), t.rev, t.id)
+                        };
+                        self.md_source_buf = buf;
+                        self.md_source_synced_rev = rev;
+                        self.md_source_tab_id = id;
+                    }
+                }
+                Action::OpenSmartChipDesigner(kind_opt) => {
+                    if let Some(k) = kind_opt {
+                        self.chip_designer.selected_kind = k.to_string();
+                    }
+                    self.chip_designer.open = true;
                 }
                 Action::OpenDepManager => {
                     self.dep_mgr.open_and_refresh(ctx);
@@ -2950,9 +3230,58 @@ impl eframe::App for App {
             egui::Panel::left("nav")
                 .resizable(true)
                 .default_size(245.0)
+                .min_size(200.0)
+                .max_size(360.0)
                 .frame(Frame::new().fill(th.chrome).inner_margin(Margin::symmetric(10, 8)).stroke(Stroke::new(1.0, th.border)))
                 .show(ui, |ui| {
                     self.nav_pane(ui, &th);
+                });
+        }
+
+        if self.md_source_open && !self.clean_screen {
+            let active_id = self.tab_ref().id;
+            let active_rev = self.tab_ref().rev;
+            if self.md_source_tab_id != active_id || self.md_source_synced_rev != active_rev {
+                self.md_source_buf = crate::markdown::to_markdown(&self.tab_ref().doc);
+                self.md_source_synced_rev = active_rev;
+                self.md_source_tab_id = active_id;
+            }
+            let mr_md = self.mr_palette();
+            egui::Panel::right("md-source-panel")
+                .resizable(true)
+                .default_size(400.0)
+                .min_size(260.0)
+                .frame(Frame::new().fill(th.chrome).inner_margin(Margin::symmetric(10, 8)).stroke(Stroke::new(1.0, th.border)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Live Markdown Source").strong().color(th.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if modernrust::modern_button(ui, &mr_md, "Close", modernrust::Role::Secondary, modernrust::ButtonVariant::Ghost, None).clicked() {
+                                self.md_source_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Edits here sync live with the formatted document.").size(11.0).color(th.subtle));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("md_src_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.md_source_buf)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(32),
+                        );
+                        if resp.changed() {
+                            let parsed = crate::markdown::from_markdown(&self.md_source_buf);
+                            let t = self.tab();
+                            t.checkpoint(EditKind::Other, now);
+                            t.doc = parsed;
+                            t.caret = t.doc.clamp(t.caret);
+                            t.anchor = t.caret;
+                            t.changed();
+                            self.md_source_synced_rev = t.rev;
+                        }
+                    });
                 });
         }
 
@@ -3636,6 +3965,7 @@ impl eframe::App for App {
 
         let mut cmds = Vec::new();
         let mut caret_screen_rect = None;
+        let mut slash_exec_id: Option<&'static str> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(th.workspace)).show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
             self.view_size = full.size();
@@ -3654,6 +3984,17 @@ impl eframe::App for App {
             let book = self.book.clone();
             let active = self.active;
             let matches = if matches!(self.dialog, Dialog::Find(_)) { self.find.matches(&self.tabs[active].doc, self.tabs[active].rev) } else { Vec::new() };
+            let pdf_matches = if matches!(self.dialog, Dialog::Find(_)) {
+                self.tabs[active]
+                    .pdf_view
+                    .as_ref()
+                    .filter(|pv| pv.is_exact())
+                    .map_or_else(Vec::new, |pv| pv.search_blocks(&self.find.query, self.find.case))
+            } else {
+                Vec::new()
+            };
+            let pdf_active_match = (!pdf_matches.is_empty())
+                .then_some(self.find.pdf_match_idx.min(pdf_matches.len().saturating_sub(1)));
             let table = std::mem::take(&mut self.sc_table);
             let sc = SmartCorrect {
                 enabled: self.cfg.smartcorrect,
@@ -3672,7 +4013,56 @@ impl eframe::App for App {
             }
             let view_h = ui.available_height();
             let tab_id = self.tabs[active].id;
+            if ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::T)) {
+                self.act(Action::ToggleFocusMode);
+            }
+            if ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::V)) {
+                self.act(Action::OpenClipboardHistory);
+            }
+            // Intercept Up/Down/Enter/Esc for the Slash Command Palette before the editor consumes them
+            let active_slash = if self.mode != DocMode::Viewing && matches!(self.dialog, Dialog::None) {
+                self.tabs[active].slash_query().and_then(|(p, q)| {
+                    let c = self.tabs[active].caret.c;
+                    if self.slash_dismissed_pos == Some((p, c)) {
+                        None
+                    } else {
+                        let items = crate::editor::filter_slash_items(&q);
+                        if items.is_empty() {
+                            None
+                        } else {
+                            Some((p, c, q, items))
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some((sp, sc_pos, _, ref items)) = active_slash {
+                self.slash_sel = self.slash_sel.min(items.len().saturating_sub(1));
+                let (k_up, k_dn, k_enter, k_esc) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                    )
+                });
+                if k_up {
+                    self.slash_sel = self.slash_sel.saturating_sub(1);
+                } else if k_dn {
+                    self.slash_sel = (self.slash_sel + 1).min(items.len() - 1);
+                } else if k_enter {
+                    slash_exec_id = Some(items[self.slash_sel].id);
+                } else if k_esc {
+                    self.slash_dismissed_pos = Some((sp, sc_pos));
+                }
+            } else {
+                self.slash_sel = 0;
+            }
             let mut clip = if self.paste_plain_next { None } else { self.clip.take() };
+            let tabs_len = self.tabs.len();
+            let sec_idx = self.split_tab.filter(|&s| s < tabs_len && s != active);
             {
                 let opts = ViewOpts {
                     zoom,
@@ -3688,85 +4078,273 @@ impl eframe::App for App {
                     speller: if self.cfg.spellcheck && self.speller.available() { Some(&self.speller) } else { None },
                     mode: self.mode,
                     shortcuts: self.cfg.shortcut_preset,
+                    pdf_filter: crate::pdf::PdfReadFilter::from_id(&self.cfg.pdf_filter),
+                    pdf_matches: &pdf_matches,
+                    pdf_active_match,
+                    two_page: self.cfg.two_page_spread,
+                    focus_mode: self.cfg.focus_mode,
                 };
-                let tab = &mut self.tabs[active];
-                let exact_pdf = tab.pdf_view.as_ref().is_some_and(|pv| pv.is_exact());
-                if exact_pdf {
-                    let (save_k, save_as_k, undo_k, redo_k, zoom_in_k, zoom_out_k, zoom_0_k) = ui.input(|i| {
-                        let cmd = i.modifiers.command;
-                        let sh = i.modifiers.shift;
-                        (
-                            cmd && !sh && i.key_pressed(egui::Key::S),
-                            cmd && sh && i.key_pressed(egui::Key::S),
-                            doc_has_keys && cmd && !sh && i.key_pressed(egui::Key::Z),
-                            doc_has_keys && cmd && (i.key_pressed(egui::Key::Y) || (sh && i.key_pressed(egui::Key::Z))),
-                            cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
-                            cmd && i.key_pressed(egui::Key::Minus),
-                            cmd && i.key_pressed(egui::Key::Num0),
-                        )
-                    });
-                    if save_k {
-                        cmds.push(Cmd::Save);
-                    } else if save_as_k {
-                        cmds.push(Cmd::SaveAs);
-                    } else if undo_k {
-                        tab.pdf_undo();
-                    } else if redo_k {
-                        tab.pdf_redo();
-                    } else if zoom_in_k {
-                        cmds.push(Cmd::ZoomIn);
-                    } else if zoom_out_k {
-                        cmds.push(Cmd::ZoomOut);
-                    } else if zoom_0_k {
-                        cmds.push(Cmd::Zoom100);
-                    }
-                } else if doc_has_keys {
-                    let lay = tab.layout(&ctx, &opts);
-                    tab.handle_keys_mode(ui, &lay, &sc, &mut clip, &mut cmds, view_h, self.mode, self.cfg.shortcut_preset);
-                }
-                self.paste_plain_next = false;
                 use crate::scrollbar::{scrollbar, SIZE};
-                let area = ui.available_rect_before_wrap();
+                let full_area = ui.available_rect_before_wrap();
                 // the original's MDI client pane is called "Workspace"
-                ui.interact(area, egui::Id::unique("workspace"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, "Workspace"));
-                let doc_rect = egui::Rect::from_min_max(area.min, area.max - vec2(SIZE, SIZE));
-                let vbar = egui::Rect::from_min_max(egui::pos2(doc_rect.max.x, area.min.y), egui::pos2(area.max.x, doc_rect.max.y));
-                let hbar = egui::Rect::from_min_max(egui::pos2(area.min.x, doc_rect.max.y), egui::pos2(doc_rect.max.x, area.max.y));
-                let corner = egui::Rect::from_min_max(doc_rect.max, area.max);
-                let mut sa = egui::ScrollArea::both()
-                    .id_salt(("doc", tab_id))
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                if let Some(o) = tab.pending_scroll.take() {
-                    sa = sa.scroll_offset(o);
-                }
-                let out = ui.scope_builder(egui::UiBuilder::new().max_rect(doc_rect), |ui| sa.show(ui, |ui| tab.show(ui, &opts, doc_id, &mut cmds))).inner;
-                caret_screen_rect = out.inner.1;
-                let off = out.state.clamped_offset();
-                let (content, view) = (out.content_size, out.inner_rect.size());
-                let sid = egui::Id::unique(("sb", tab_id));
-                if let Some(y) = scrollbar(ui, vbar, true, off.y, content.y, view.y, &th, sid.with("v")) {
-                    tab.pending_scroll = Some(vec2(off.x, y));
-                    ctx.request_repaint();
-                }
-                if let Some(x) = scrollbar(ui, hbar, false, off.x, content.x, view.x, &th, sid.with("h")) {
-                    tab.pending_scroll = Some(vec2(x, off.y));
-                    ctx.request_repaint();
-                }
-                ui.painter().rect_filled(corner, 0.0, th.chrome);
-                // format painter: paint the copied look onto the next selection made with the mouse
-                if let Some((st, f)) = self.painter_style {
-                    if ui.input(|i| i.pointer.primary_released()) && tab.has_selection() {
-                        tab.checkpoint(EditKind::Other, ui.input(|i| i.time));
-                        let (a, b) = tab.selection();
-                        tab.doc.restyle(a, b, &move |s| *s = st);
-                        for p in tab.doc.para_range(a, b) {
-                            let keep = tab.doc.paras[p].fmt.page_break_before;
-                            tab.doc.paras[p].fmt = ParaFmt { page_break_before: keep, ..f };
+                ui.interact(full_area, egui::Id::unique("workspace"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, "Workspace"));
+
+                let (area, div_and_right) = if let Some(si) = sec_idx {
+                    let div_w = 8.0f32;
+                    let left_w = ((full_area.width() - div_w) * self.split_ratio.clamp(0.25, 0.75)).max(180.0);
+                    let left_r = egui::Rect::from_min_size(full_area.min, vec2(left_w, full_area.height()));
+                    let div_r = egui::Rect::from_min_size(pos2(left_r.max.x, full_area.min.y), vec2(div_w, full_area.height()));
+                    let right_r = egui::Rect::from_min_max(pos2(div_r.max.x, full_area.min.y), full_area.max);
+                    (left_r, Some((si, div_r, right_r)))
+                } else {
+                    (full_area, None)
+                };
+
+                let (off, primary_max_y, primary_frac) = {
+                    let tab = &mut self.tabs[active];
+                    let exact_pdf = tab.pdf_view.as_ref().is_some_and(|pv| pv.is_exact());
+                    if exact_pdf {
+                        let (save_k, save_as_k, undo_k, redo_k, zoom_in_k, zoom_out_k, zoom_0_k) = ui.input(|i| {
+                            let cmd = i.modifiers.command;
+                            let sh = i.modifiers.shift;
+                            (
+                                cmd && !sh && i.key_pressed(egui::Key::S),
+                                cmd && sh && i.key_pressed(egui::Key::S),
+                                doc_has_keys && cmd && !sh && i.key_pressed(egui::Key::Z),
+                                doc_has_keys && cmd && (i.key_pressed(egui::Key::Y) || (sh && i.key_pressed(egui::Key::Z))),
+                                cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                                cmd && i.key_pressed(egui::Key::Minus),
+                                cmd && i.key_pressed(egui::Key::Num0),
+                            )
+                        });
+                        if save_k {
+                            cmds.push(Cmd::Save);
+                        } else if save_as_k {
+                            cmds.push(Cmd::SaveAs);
+                        } else if undo_k {
+                            tab.pdf_undo();
+                        } else if redo_k {
+                            tab.pdf_redo();
+                        } else if zoom_in_k {
+                            cmds.push(Cmd::ZoomIn);
+                        } else if zoom_out_k {
+                            cmds.push(Cmd::ZoomOut);
+                        } else if zoom_0_k {
+                            cmds.push(Cmd::Zoom100);
                         }
-                        tab.changed();
-                        tab.scroll_to_caret = false;
-                        self.painter_style = None;
+                    } else if doc_has_keys {
+                        let lay = tab.layout(&ctx, &opts);
+                        tab.handle_keys_mode(ui, &lay, &sc, &mut clip, &mut cmds, view_h, self.mode, self.cfg.shortcut_preset);
+                        // Auto-expand user text snippets (e.g. `;today `, `;sig `) when Space is typed
+                        let pos = tab.doc.clamp(tab.caret);
+                        if pos.c >= 2 && tab.doc.paras[pos.p].text[pos.c - 1] == ' ' {
+                            let before_space = pos.c - 1;
+                            let mut word_start = before_space;
+                            while word_start > 0 && !tab.doc.paras[pos.p].text[word_start - 1].is_whitespace() {
+                                word_start -= 1;
+                            }
+                            let tok: String = tab.doc.paras[pos.p].text[word_start..before_space].iter().collect();
+                            if let Some(sn) = self.templates.snippets.iter().find(|s| s.trigger == tok) {
+                                let expanded = crate::templates::resolve_snippet_expansion(&sn.expansion);
+                                tab.doc.delete_range(Pos::new(pos.p, word_start), Pos::new(pos.p, pos.c));
+                                let st = tab.doc.paras[pos.p].style_at(word_start);
+                                tab.doc.insert_text(Pos::new(pos.p, word_start), &format!("{expanded} "), st);
+                                let new_c = word_start + expanded.chars().count() + 1;
+                                tab.caret = Pos::new(pos.p, new_c);
+                                tab.anchor = tab.caret;
+                                tab.changed();
+                            }
+                        }
+                    }
+                    self.paste_plain_next = false;
+
+                    let doc_rect = egui::Rect::from_min_max(area.min, area.max - vec2(SIZE, SIZE));
+                    let vbar = egui::Rect::from_min_max(egui::pos2(doc_rect.max.x, area.min.y), egui::pos2(area.max.x, doc_rect.max.y));
+                    let hbar = egui::Rect::from_min_max(egui::pos2(area.min.x, doc_rect.max.y), egui::pos2(doc_rect.max.x, area.max.y));
+                    let corner = egui::Rect::from_min_max(doc_rect.max, area.max);
+                    let mut sa = egui::ScrollArea::both()
+                        .id_salt(("doc", tab_id))
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if let Some(o) = tab.pending_scroll.take() {
+                        sa = sa.scroll_offset(o);
+                    }
+                    let out = ui.scope_builder(egui::UiBuilder::new().max_rect(doc_rect), |ui| sa.show(ui, |ui| tab.show(ui, &opts, doc_id, &mut cmds))).inner;
+                    caret_screen_rect = out.inner.1;
+                    let off = out.state.clamped_offset();
+                    let (content, view) = (out.content_size, out.inner_rect.size());
+                    let primary_max_y = (content.y - view.y).max(0.0);
+                    let primary_frac = if primary_max_y > 1.0 { (off.y / primary_max_y).clamp(0.0, 1.0) } else { 0.0 };
+                    let sid = egui::Id::unique(("sb", tab_id));
+                    if let Some(y) = scrollbar(ui, vbar, true, off.y, content.y, view.y, &th, sid.with("v")) {
+                        tab.pending_scroll = Some(vec2(off.x, y));
+                        ctx.request_repaint();
+                    }
+                    if let Some(x) = scrollbar(ui, hbar, false, off.x, content.x, view.x, &th, sid.with("h")) {
+                        tab.pending_scroll = Some(vec2(x, off.y));
+                        ctx.request_repaint();
+                    }
+                    ui.painter().rect_filled(corner, 0.0, th.chrome);
+                    // format painter: paint the copied look onto the next selection made with the mouse
+                    if let Some((st, f)) = self.painter_style {
+                        if ui.input(|i| i.pointer.primary_released()) && tab.has_selection() {
+                            tab.checkpoint(EditKind::Other, ui.input(|i| i.time));
+                            let (a, b) = tab.selection();
+                            tab.doc.restyle(a, b, &move |s| *s = st);
+                            for p in tab.doc.para_range(a, b) {
+                                let keep = tab.doc.paras[p].fmt.page_break_before;
+                                tab.doc.paras[p].fmt = ParaFmt { page_break_before: keep, ..f };
+                            }
+                            tab.changed();
+                            tab.scroll_to_caret = false;
+                            self.painter_style = None;
+                        }
+                    }
+                    (off, primary_max_y, primary_frac)
+                };
+                drop(opts);
+
+                // Render draggable divider & secondary Split View pane if active
+                if let Some((si, div_r, right_r)) = div_and_right {
+                    let div_resp = ui
+                        .interact(div_r, ui.make_persistent_id("split_divider"), Sense::drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    let div_col = if div_resp.dragged() || div_resp.hovered() {
+                        th.accent
+                    } else {
+                        th.border
+                    };
+                    ui.painter().rect_filled(div_r, 0.0, th.chrome);
+                    ui.painter().line_segment(
+                        [pos2(div_r.center().x, div_r.min.y), pos2(div_r.center().x, div_r.max.y)],
+                        Stroke::new(2.0, div_col),
+                    );
+                    if div_resp.dragged() {
+                        if let Some(pp) = div_resp.interact_pointer_pos() {
+                            self.split_ratio = ((pp.x - full_area.min.x) / full_area.width().max(1.0)).clamp(0.25, 0.75);
+                        }
+                    }
+
+                    // Secondary pane header bar (tab selector + Sync Scroll + Swap + Close)
+                    let hdr_h = 28.0f32;
+                    let hdr_r = egui::Rect::from_min_size(right_r.min, vec2(right_r.width(), hdr_h));
+                    let body_r = egui::Rect::from_min_max(pos2(right_r.min.x, hdr_r.max.y), right_r.max);
+                    ui.painter().rect_filled(hdr_r, 0.0, th.chrome);
+                    ui.painter().line_segment([pos2(hdr_r.min.x, hdr_r.max.y), pos2(hdr_r.max.x, hdr_r.max.y)], Stroke::new(1.0, th.border));
+
+                    let tab_titles: Vec<(usize, String)> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != active)
+                        .map(|(i, t)| (i, t.title()))
+                        .collect();
+                    let sec_title = self.tabs[si].title();
+                    let mut next_split_tab: Option<usize> = None;
+                    let mut do_swap = false;
+                    let mut do_close = false;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(hdr_r.shrink2(vec2(6.0, 2.0))), |ui| {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("split_tab_picker")
+                                .selected_text(RichText::new(&sec_title).size(12.0).strong().color(th.text))
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, title) in &tab_titles {
+                                        if ui.selectable_label(*i == si, title).clicked() {
+                                            next_split_tab = Some(*i);
+                                        }
+                                    }
+                                });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").on_hover_text("Close Split View").clicked() {
+                                    do_close = true;
+                                }
+                                if ui.small_button("⇄ Swap").on_hover_text("Swap left & right panes").clicked() {
+                                    do_swap = true;
+                                }
+                                let sync_lbl = if self.split_sync_scroll { "Sync ●" } else { "Sync" };
+                                if ui
+                                    .small_button(RichText::new(sync_lbl).color(if self.split_sync_scroll { th.accent } else { th.subtle }))
+                                    .on_hover_text("Synchronize vertical scroll position between left & right panes")
+                                    .clicked()
+                                {
+                                    self.split_sync_scroll = !self.split_sync_scroll;
+                                }
+                            });
+                        });
+                    });
+
+                    let sec_id = self.tabs[si].id;
+                    let sec_doc_id = ui.make_persistent_id(("split_doc_focus", sec_id));
+                    let mut sec_cmds = Vec::new();
+                    let sec_doc_rect = egui::Rect::from_min_max(body_r.min, body_r.max - vec2(SIZE, SIZE));
+                    let sec_vbar = egui::Rect::from_min_max(pos2(sec_doc_rect.max.x, body_r.min.y), pos2(body_r.max.x, sec_doc_rect.max.y));
+                    let sec_hbar = egui::Rect::from_min_max(pos2(body_r.min.x, sec_doc_rect.max.y), pos2(sec_doc_rect.max.x, body_r.max.y));
+                    let sec_corner = egui::Rect::from_min_max(sec_doc_rect.max, body_r.max);
+
+                    let sec_opts = ViewOpts {
+                        zoom: (zoom * 0.92).clamp(ZOOM_MIN, ZOOM_MAX),
+                        draft: self.draft,
+                        show_marks: self.show_marks,
+                        margin_guides: self.cfg.margin_guides,
+                        block_cursor: self.cfg.block_cursor,
+                        header_footer: self.show_hf,
+                        matches: &[],
+                        theme: &th,
+                        book: &book,
+                        fonts_rev: self.fonts_rev,
+                        speller: None,
+                        mode: DocMode::Viewing,
+                        shortcuts: self.cfg.shortcut_preset,
+                        pdf_filter: crate::pdf::PdfReadFilter::from_id(&self.cfg.pdf_filter),
+                        pdf_matches: &[],
+                        pdf_active_match: None,
+                        two_page: false,
+                        focus_mode: false,
+                    };
+
+                    let sec_tab = &mut self.tabs[si];
+                    let mut sec_sa = egui::ScrollArea::both()
+                        .id_salt(("split_doc", sec_id))
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if let Some(o) = sec_tab.pending_scroll.take() {
+                        sec_sa = sec_sa.scroll_offset(o);
+                    }
+                    let sec_out = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(sec_doc_rect), |ui| {
+                            sec_sa.show(ui, |ui| sec_tab.show(ui, &sec_opts, sec_doc_id, &mut sec_cmds))
+                        })
+                        .inner;
+                    let sec_off = sec_out.state.clamped_offset();
+                    let (sec_content, sec_view) = (sec_out.content_size, sec_out.inner_rect.size());
+                    let sec_max_y = (sec_content.y - sec_view.y).max(0.0);
+
+                    if self.split_sync_scroll && (primary_frac - self.split_last_primary_frac).abs() > 0.002 {
+                        let target_y = Self::sync_scroll_offset(off.y, primary_max_y, sec_max_y);
+                        sec_tab.pending_scroll = Some(vec2(sec_off.x, target_y));
+                    }
+                    self.split_last_primary_frac = primary_frac;
+
+                    let sec_sid = egui::Id::unique(("sb_split", sec_id));
+                    if let Some(y) = scrollbar(ui, sec_vbar, true, sec_off.y, sec_content.y, sec_view.y, &th, sec_sid.with("v")) {
+                        sec_tab.pending_scroll = Some(vec2(sec_off.x, y));
+                        ctx.request_repaint();
+                    }
+                    if let Some(x) = scrollbar(ui, sec_hbar, false, sec_off.x, sec_content.x, sec_view.x, &th, sec_sid.with("h")) {
+                        sec_tab.pending_scroll = Some(vec2(x, sec_off.y));
+                        ctx.request_repaint();
+                    }
+                    ui.painter().rect_filled(sec_corner, 0.0, th.chrome);
+
+                    if let Some(nt) = next_split_tab {
+                        self.split_tab = Some(nt);
+                    }
+                    if do_swap {
+                        self.act(Action::SwapSplitPanes);
+                    }
+                    if do_close {
+                        self.act(Action::CloseSplitView);
                     }
                 }
             }
@@ -3779,6 +4357,189 @@ impl eframe::App for App {
             }
         });
 
+        // Floating Slash Command Palette (`/`) anchored at caret
+        let slash_popup_items = if self.mode != DocMode::Viewing && matches!(self.dialog, Dialog::None) {
+            self.tab_ref().slash_query().and_then(|(p, q)| {
+                let c = self.tab_ref().caret.c;
+                if self.slash_dismissed_pos == Some((p, c)) {
+                    None
+                } else {
+                    let items = crate::editor::filter_slash_items(&q);
+                    if items.is_empty() { None } else { Some((q, items)) }
+                }
+            })
+        } else {
+            None
+        };
+        if let (Some((_q, items)), Some(cr)) = (slash_popup_items, caret_screen_rect) {
+            let sel_idx = self.slash_sel.min(items.len().saturating_sub(1));
+            let pop_pos = pos2(cr.min.x.max(16.0), (cr.max.y + 4.0).min(ctx.content_rect().max.y - 260.0).max(40.0));
+            egui::Area::new(egui::Id::unique("slash-command-palette"))
+                .fixed_pos(pop_pos)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    Frame::new()
+                        .fill(th.surface_elevated)
+                        .corner_radius(8)
+                        .stroke(Stroke::new(1.0, th.border))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(250.0);
+                            ui.label(RichText::new("INSERT BLOCK  (↑↓ · Enter · Esc)").size(10.0).strong().color(th.subtle));
+                            ui.add_space(4.0);
+                            for (idx, it) in items.iter().enumerate() {
+                                let is_sel = idx == sel_idx;
+                                let row_bg = if is_sel { th.accent_soft } else { Color32::TRANSPARENT };
+                                let resp = Frame::new()
+                                    .fill(row_bg)
+                                    .corner_radius(5)
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(234.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(it.label).size(12.5).strong().color(if is_sel { th.accent } else { th.text }));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(it.desc).size(10.5).color(th.subtle));
+                                            });
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.hovered() {
+                                    self.slash_sel = idx;
+                                }
+                                if resp.clicked() {
+                                    slash_exec_id = Some(it.id);
+                                }
+                            }
+                        });
+                });
+        }
+
+        if let Some(cmd_id) = slash_exec_id {
+            self.tab().clear_slash_prefix(now);
+            self.slash_sel = 0;
+            self.slash_dismissed_pos = None;
+            match cmd_id {
+                "h1" => self.act(Action::Style(4)),
+                "h2" => self.act(Action::Style(5)),
+                "h3" => self.act(Action::Style(6)),
+                "bullet" => self.act(Action::List(ListKind::Bullet)),
+                "number" => self.act(Action::List(ListKind::Number)),
+                "check" => self.act(Action::List(ListKind::Checklist)),
+                "quote" => self.act(Action::Style(7)),
+                "note" | "tip" | "warning" | "caution" => {
+                    let ck = match cmd_id {
+                        "note" => 1,
+                        "tip" => 2,
+                        "warning" => 4,
+                        _ => 5,
+                    };
+                    if let Some((_, _, acc, tint)) = crate::doc::callout_meta(ck) {
+                        let t = self.tab();
+                        let p = t.doc.clamp(t.caret).p;
+                        t.checkpoint(EditKind::Other, now);
+                        t.doc.paras[p].fmt.style = 7;
+                        t.doc.paras[p].fmt.callout = ck;
+                        t.doc.paras[p].fmt.left_in = 0.22;
+                        t.doc.paras[p].fmt.shading = Some(tint);
+                        t.doc.paras[p].fmt.pborders.left = Some(BorderSpec { width_pt: 3.0, color: acc });
+                        t.doc.paras[p].fmt.space_before = 10.0;
+                        t.changed();
+                    }
+                }
+                "code" => {
+                    self.act(Action::Style(10));
+                    let t = self.tab();
+                    let p = t.doc.clamp(t.caret).p;
+                    t.doc.paras[p].fmt.code_lang = crate::syntax::CodeLang::Rust as u8;
+                    t.changed();
+                }
+                "table" => self.act(Action::InsertTable { rows: 3, cols: 3, header_shading: Some([232, 240, 254]) }),
+                "hr" => self.act(Action::HorizontalRule),
+                "date" => {
+                    let today = chrono::Local::now().format("%B %d, %Y").to_string();
+                    self.act(Action::InsertText(today));
+                }
+                "page" => self.act(Action::PageBreak),
+                _ => {}
+            }
+        }
+
+        // Floating Selection Mini-Toolbar (Bold, Italic, Underline, Strike, Highlight, Link, Comment)
+        let show_sel_bar = self.mode != DocMode::Viewing
+            && !self.tab_ref().context_menu_open
+            && !self.chip_designer.open
+            && matches!(self.dialog, Dialog::None)
+            && !self.tab_ref().pdf_view.as_ref().is_some_and(|pv| pv.is_exact())
+            && self.tab_ref().has_selection()
+            && !self.tab_ref().is_dragging_selection;
+        if show_sel_bar {
+            if let Some(cr) = caret_screen_rect {
+                let st = self.tab_ref().typing_style();
+                let bar_pos = pos2(
+                    cr.min.x.clamp(16.0, (ctx.content_rect().max.x - 270.0).max(16.0)),
+                    (cr.min.y - 38.0).max(60.0),
+                );
+                egui::Area::new(egui::Id::unique("floating-selection-bar"))
+                    .fixed_pos(bar_pos)
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        Frame::new()
+                            .fill(th.surface_elevated)
+                            .corner_radius(8)
+                            .stroke(Stroke::new(1.0, th.border))
+                            .inner_margin(Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let fmt_btn = |ui: &mut egui::Ui, lbl: &str, active: bool, tip: &str| -> bool {
+                                        ui.add(
+                                            egui::Button::new(
+                                                RichText::new(lbl)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(if active { th.accent } else { th.text }),
+                                            )
+                                            .fill(if active { th.accent_soft } else { Color32::TRANSPARENT })
+                                            .corner_radius(4.0),
+                                        )
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    };
+                                    if fmt_btn(ui, "B", st.bold, "Bold (Ctrl+B)") {
+                                        self.act(Action::Bold);
+                                    }
+                                    if fmt_btn(ui, "I", st.italic, "Italic (Ctrl+I)") {
+                                        self.act(Action::Italic);
+                                    }
+                                    if fmt_btn(ui, "U", st.underline, "Underline (Ctrl+U)") {
+                                        self.act(Action::Underline);
+                                    }
+                                    if fmt_btn(ui, "S", st.strike, "Strikethrough") {
+                                        self.act(Action::Strike);
+                                    }
+                                    if fmt_btn(ui, "HL", st.highlight.is_some(), "Toggle yellow highlight") {
+                                        if st.highlight.is_some() {
+                                            self.act(Action::Highlight(None));
+                                        } else {
+                                            self.act(Action::Highlight(Some([254, 240, 138])));
+                                        }
+                                    }
+                                    ui.separator();
+                                    if fmt_btn(ui, "Link", st.link > 0, "Insert link (Ctrl+K)") {
+                                        let sel = self.tab_ref().selected_text();
+                                        self.act(Action::Dialog(Dialog::Link { text: sel, url: String::new() }));
+                                    }
+                                    if fmt_btn(ui, "Note", false, "Add comment (Ctrl+Alt+M)") {
+                                        self.act(Action::Dialog(Dialog::Comment(String::new())));
+                                    }
+                                });
+                            });
+                    });
+            }
+        }
+
         // Floating Google Docs Link Preview Card when caret sits on a link
         let active_link = {
             let t = self.tab_ref();
@@ -3786,6 +4547,7 @@ impl eframe::App for App {
                 t.doc.link_url(lid).map(|u| (a, b, u.to_string(), t.doc.text_range(a, b)))
             })
         };
+        let has_active_link = active_link.is_some();
         if let (Some((la, _lb, url, ltxt)), Some(cr)) = (active_link, caret_screen_rect) {
             egui::Area::new(egui::Id::unique("link-popover"))
                 .fixed_pos(pos2(cr.min.x.max(20.0), cr.max.y + 6.0))
@@ -3819,34 +4581,249 @@ impl eframe::App for App {
                 });
         }
 
+        // Floating Smart Chip Quick-Style Popover when caret sits inside a highlighted chip pill
+        let active_chip = if !has_active_link
+            && !self.chip_designer.open
+            && !self.tab_ref().context_menu_open
+            && self.mode != DocMode::Viewing
+            && !self.tab_ref().has_selection()
+            && matches!(self.dialog, Dialog::None)
+            && !self.tab_ref().pdf_view.as_ref().is_some_and(|pv| pv.is_exact())
+        {
+            let t = self.tab_ref();
+            crate::smart_chip::chip_run_at_caret(&t.doc, t.caret).map(|(p, s, e, st)| {
+                let txt: String = t.doc.paras[p].text[s..e].iter().collect();
+                (p, s, e, st, txt)
+            })
+        } else {
+            None
+        };
+        if let (Some((cp, cs, ce, mut cst, chip_txt)), Some(cr)) = (active_chip, caret_screen_rect) {
+            let orig_st = cst;
+            let mut toggle_icon = false;
+            let mut chosen_glyph: Option<&'static str> = None;
+            let mut open_designer = false;
+            let cur_icon = crate::smart_chip::leading_chip_icon(&chip_txt);
+            let has_icon = cur_icon.is_some();
+            let mut transparent_pill = cst.highlight.is_none();
+            let mut bg = cst.highlight.unwrap_or([219, 234, 254]);
+            let mut fg = cst.color;
+            let pop_pos = pos2(
+                cr.min.x.clamp(16.0, (ctx.content_rect().max.x - 460.0).max(16.0)),
+                (cr.max.y + 6.0).min(ctx.content_rect().max.y - 44.0),
+            );
+            egui::Area::new(egui::Id::unique("smart-chip-popover"))
+                .fixed_pos(pop_pos)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    Frame::new()
+                        .fill(th.surface_elevated)
+                        .corner_radius(8)
+                        .stroke(Stroke::new(1.0, th.border))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new("Chip:").size(11.0).strong().color(th.subtle));
+                                if ui
+                                    .selectable_label(has_icon, RichText::new(if has_icon { "Icon ✓" } else { "+ Icon" }).size(11.0))
+                                    .on_hover_text("Toggle leading icon on this smart chip")
+                                    .clicked()
+                                {
+                                    toggle_icon = true;
+                                }
+                                let g_lbl = match cur_icon.as_deref() {
+                                    Some(ic) => format!("{ic} ▾"),
+                                    None => "Glyph ▾".to_string(),
+                                };
+                                let glyph_r = ui
+                                    .small_button(g_lbl)
+                                    .on_hover_text("Choose from 30 smart chip glyphs");
+                                egui::Popup::menu(&glyph_r)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        if let Some(g) = crate::smart_chip::glyph_picker_grid(
+                                            ui,
+                                            cur_icon.as_deref().unwrap_or(""),
+                                            th.accent,
+                                            th.accent_soft,
+                                            th.subtle,
+                                        ) {
+                                            chosen_glyph = Some(g);
+                                            ui.close();
+                                        }
+                                    });
+                                ui.separator();
+                                ui.toggle_value(&mut cst.bold, RichText::new("B").size(11.5).strong());
+                                ui.toggle_value(&mut cst.italic, RichText::new("I").size(11.5).italics());
+                                ui.toggle_value(&mut cst.underline, RichText::new("U").size(11.5).underline());
+                                ui.separator();
+                                let txt_r = ui
+                                    .small_button("Text ▾")
+                                    .on_hover_text("Choose chip text color (blocks + RGB)");
+                                egui::Popup::menu(&txt_r)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        ui.set_max_width(185.0);
+                                        ui.label(RichText::new("TEXT COLOR").size(9.5).strong().color(th.subtle));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                            for &c in crate::smart_chip::TEXT_COLOR_BLOCKS {
+                                                if crate::smart_chip::color_block_swatch(ui, c, fg == c, th.accent) {
+                                                    fg = c;
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("RGB:").size(10.5).color(th.subtle));
+                                            ui.color_edit_button_srgb(&mut fg);
+                                        });
+                                    });
+                                let pill_r = ui
+                                    .small_button("Pill ▾")
+                                    .on_hover_text("Choose pill color, transparent (no pill), or RGB");
+                                egui::Popup::menu(&pill_r)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        ui.set_max_width(195.0);
+                                        ui.label(RichText::new("PILL BACKGROUND").size(9.5).strong().color(th.subtle));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                            if crate::smart_chip::transparent_swatch(ui, transparent_pill, th.accent) {
+                                                transparent_pill = true;
+                                                ui.close();
+                                            }
+                                            for &c in crate::smart_chip::PILL_COLOR_BLOCKS {
+                                                if crate::smart_chip::color_block_swatch(ui, c, !transparent_pill && bg == c, th.accent) {
+                                                    transparent_pill = false;
+                                                    bg = c;
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("RGB:").size(10.5).color(th.subtle));
+                                            if ui.color_edit_button_srgb(&mut bg).changed() {
+                                                transparent_pill = false;
+                                            }
+                                        });
+                                    });
+                                ui.separator();
+                                if ui.small_button("Customize…").on_hover_text("Open Smart Chip Style & Color Designer").clicked() {
+                                    open_designer = true;
+                                }
+                            });
+                        });
+                });
+            cst.color = fg;
+            if transparent_pill {
+                cst.highlight = None;
+                cst.highlight_to = None;
+            } else {
+                cst.highlight = Some(bg);
+            }
+            if let Some(new_g) = chosen_glyph {
+                let updated = crate::smart_chip::replace_chip_text_icon(&chip_txt, new_g);
+                let t = self.tab();
+                if cst.chip_id == 0 {
+                    cst.chip_id = t.doc.next_chip_id();
+                }
+                t.checkpoint(EditKind::Other, now);
+                t.doc.delete_range(Pos::new(cp, cs), Pos::new(cp, ce));
+                let end_pos = t.doc.insert_text(Pos::new(cp, cs), &updated, cst);
+                t.caret = Pos::new(cp, (cs + 1).min(end_pos.c));
+                t.anchor = t.caret;
+                t.changed();
+            } else if toggle_icon {
+                let updated = crate::smart_chip::toggle_chip_text_icon(&chip_txt, "⭐");
+                let t = self.tab();
+                if cst.chip_id == 0 {
+                    cst.chip_id = t.doc.next_chip_id();
+                }
+                t.checkpoint(EditKind::Other, now);
+                t.doc.delete_range(Pos::new(cp, cs), Pos::new(cp, ce));
+                let end_pos = t.doc.insert_text(Pos::new(cp, cs), &updated, cst);
+                t.caret = Pos::new(cp, (cs + 1).min(end_pos.c));
+                t.anchor = t.caret;
+                t.changed();
+            } else if cst != orig_st {
+                let t = self.tab();
+                if cst.chip_id == 0 {
+                    cst.chip_id = t.doc.next_chip_id();
+                }
+                t.checkpoint(EditKind::Other, now);
+                t.doc.restyle(Pos::new(cp, cs), Pos::new(cp, ce), &move |s| *s = cst);
+                t.changed();
+            }
+            if open_designer {
+                self.act(Action::OpenSmartChipDesigner(None));
+            }
+        }
+
         // Floating Editorial Studio Image Bar (Resize + Inline Caption + Alignment) when an image is selected
         let active_img_info = {
             let t = self.tab_ref();
             t.selected_image_rect.and_then(|(img_id, para_idx, full_r)| {
                 t.doc.image(img_id).cloned().map(|img| {
                     let align = t.doc.paras.get(para_idx).map_or(Align::Center, |p| p.fmt.align);
+                    let para_has_text = t.doc.paras.get(para_idx).is_some_and(|p| !p.text.is_empty());
                     let max_w_in = (t.doc.page.width - t.doc.page.margin_left - t.doc.page.margin_right).max(1.0);
-                    (img, para_idx, full_r, align, max_w_in)
+                    // Collect all other pictures in document order for "Copy Size from"
+                    let mut other_imgs: Vec<(u64, String, f32, f32)> = Vec::new();
+                    let mut fig_num = 0usize;
+                    for p in &t.doc.paras {
+                        let oid = p.fmt.image_id;
+                        if oid > 0 {
+                            fig_num += 1;
+                            if oid != img_id && !other_imgs.iter().any(|(id, ..)| *id == oid) {
+                                if let Some(oim) = t.doc.image(oid) {
+                                    let title = if !oim.caption.trim().is_empty() {
+                                        oim.caption.trim().to_string()
+                                    } else if !oim.name.trim().is_empty() {
+                                        oim.name.trim().to_string()
+                                    } else {
+                                        format!("Picture {fig_num}")
+                                    };
+                                    let short: String = if title.chars().count() > 24 {
+                                        title.chars().take(22).collect::<String>() + "…"
+                                    } else {
+                                        title
+                                    };
+                                    other_imgs.push((oid, format!("#{fig_num} · {short}"), oim.width_in, oim.height_in));
+                                }
+                            }
+                        }
+                    }
+                    (img, para_idx, full_r, align, para_has_text, max_w_in, other_imgs)
                 })
             })
         };
-        if let Some((img_snap, para_idx, full_r, cur_align, max_w_in)) = active_img_info {
+        if let Some((img_snap, para_idx, full_r, cur_align, para_has_text, max_w_in, other_imgs)) = active_img_info {
             if !matches!(self.dialog, Dialog::ImageProps(_)) && !self.clean_screen {
                 let screen = ctx.content_rect();
-                let bar_w = 500.0_f32;
+                let bar_w = 570.0_f32;
                 let bar_x = (full_r.center().x - bar_w * 0.5).clamp(screen.min.x + 16.0, (screen.max.x - bar_w - 16.0).max(screen.min.x + 16.0));
-                let bar_y = if full_r.max.y + 84.0 < screen.max.y - 28.0 {
+                let bar_y = if full_r.max.y + 114.0 < screen.max.y - 28.0 {
                     full_r.max.y + 8.0
                 } else {
-                    (full_r.min.y - 78.0).max(screen.min.y + 84.0)
+                    (full_r.min.y - 108.0).max(screen.min.y + 84.0)
                 };
                 let mut w_in = img_snap.width_in;
                 let mut h_in = img_snap.height_in;
                 let mut caption = img_snap.caption.clone();
                 let mut align = cur_align;
+                let mut anchor = img_snap.anchor;
+                let mut valign = img_snap.valign;
+                let mut want_join_neighbor = false;
+                let mut want_detach = false;
+                let mut copy_size_src: Option<(u64, String, bool)> = None;
                 let mut open_props = false;
                 let mut delete_img = false;
                 let nat_aspect = img_snap.aspect_ratio();
+                let mr_img = self.mr_palette();
 
                 egui::Area::new(egui::Id::unique("image-studio-bar"))
                     .fixed_pos(pos2(bar_x, bar_y))
@@ -3874,20 +4851,64 @@ impl eframe::App for App {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut caption)
                                                 .id_salt(("img-inline-cap", img_snap.id))
-                                                .desired_width(275.0)
+                                                .desired_width(290.0)
                                                 .hint_text("Type a caption below image (e.g. Figure 1)…"),
                                         );
-                                        if ui.small_button("Size & Caption…").on_hover_text("Open full image size & caption dialog").clicked() {
+                                        if ui.small_button("Size…").on_hover_text("Open full image size & caption dialog").clicked() {
                                             open_props = true;
                                         }
                                         if icon_button(ui, &th, Icon::Trash, "Remove image (Delete)", false, true).clicked() {
                                             delete_img = true;
                                         }
                                     });
-                                    // Row 2: Quick Resize presets, +/- step, 1:1 aspect reset, and Alignment
+                                    // Row 2: Text Anchor / Join Placement (`Block | Join Left | Join Right | Inline`) + Vertical Align + Join/Detach
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Anchor:").size(11.5).color(th.subtle).strong());
+                                        let mut anch_idx = anchor.index();
+                                        if crate::templates::wide_segmented_pill(
+                                            ui,
+                                            &mr_img,
+                                            "img_anchor_pill",
+                                            &["Block", "Join Left", "Join Right", "Inline"],
+                                            &mut anch_idx,
+                                        ) {
+                                            let chosen = crate::doc::ImageAnchor::from_index(anch_idx);
+                                            if chosen == crate::doc::ImageAnchor::Block && para_has_text {
+                                                want_detach = true;
+                                            } else if chosen.is_joined() && !para_has_text {
+                                                anchor = chosen;
+                                                want_join_neighbor = true;
+                                            } else {
+                                                anchor = chosen;
+                                            }
+                                        }
+                                        if anchor.is_joined() {
+                                            ui.separator();
+                                            for (vi, vlbl) in [(0u8, "Top"), (1, "Mid"), (2, "Bot")] {
+                                                if ui
+                                                    .selectable_label(valign == vi, RichText::new(vlbl).size(11.0))
+                                                    .on_hover_text("Vertical alignment between picture and joined text")
+                                                    .clicked()
+                                                {
+                                                    valign = vi;
+                                                }
+                                            }
+                                            if ui.small_button("Detach").on_hover_text("Move picture onto its own standalone paragraph").clicked() {
+                                                want_detach = true;
+                                            }
+                                        } else if ui
+                                            .small_button("⚓ Join to ¶")
+                                            .on_hover_text("Weld this picture to the neighboring paragraph so they always move together")
+                                            .clicked()
+                                        {
+                                            anchor = crate::doc::ImageAnchor::JoinRight;
+                                            want_join_neighbor = true;
+                                        }
+                                    });
+                                    // Row 3: Quick Resize presets, +/- step, 1:1 aspect reset, and Alignment
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("Resize:").size(11.5).color(th.subtle).strong());
-                                        for (lbl, frac) in [("25%", 0.25_f32), ("50%", 0.50), ("75%", 0.75), ("100%", 1.0)] {
+                                        for (lbl, frac) in [("25%", 0.25_f32), ("35%", 0.35), ("50%", 0.50), ("75%", 0.75), ("100%", 1.0)] {
                                             let active_p = ((w_in / max_w_in) - frac).abs() < 0.04;
                                             if ui.selectable_label(active_p, RichText::new(lbl).size(11.5)).on_hover_text(format!("Scale image to {lbl} of page width")).clicked() {
                                                 w_in = (max_w_in * frac).clamp(0.5, max_w_in);
@@ -3907,24 +4928,115 @@ impl eframe::App for App {
                                             h_in = (w_in / nat_aspect).clamp(0.4, 20.0);
                                         }
                                         ui.separator();
-                                        if icon_button(ui, &th, Icon::AlignLeft, "Align image left", align == Align::Left, true).clicked() {
-                                            align = Align::Left;
-                                        }
-                                        if icon_button(ui, &th, Icon::AlignCenter, "Center image", align == Align::Center, true).clicked() {
-                                            align = Align::Center;
-                                        }
-                                        if icon_button(ui, &th, Icon::AlignRight, "Align image right", align == Align::Right, true).clicked() {
-                                            align = Align::Right;
+                                        ui.add_enabled_ui(!other_imgs.is_empty(), |ui| {
+                                            let csf_resp = ui
+                                                .small_button("Copy Size from ▾")
+                                                .on_hover_text(if other_imgs.is_empty() {
+                                                    "Insert another picture in this document to copy its exact size"
+                                                } else {
+                                                    "Copy exact dimensions from another picture in this document"
+                                                });
+                                            egui::Popup::menu(&csf_resp)
+                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                                .show(|ui| {
+                                                    ui.set_min_width(235.0);
+                                                    ui.label(
+                                                        RichText::new("COPY IDENTICAL SIZE FROM:")
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(th.subtle),
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    for (oid, label, ow, oh) in &other_imgs {
+                                                        if ui
+                                                            .selectable_label(false, format!("{label}  ({ow:.2}×{oh:.2}\")"))
+                                                            .on_hover_text("Apply identical width & height to the selected picture")
+                                                            .clicked()
+                                                        {
+                                                            copy_size_src = Some((*oid, label.clone(), false));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                    ui.separator();
+                                                    ui.label(
+                                                        RichText::new("MATCH WIDTH ONLY (KEEP ASPECT):")
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(th.subtle),
+                                                    );
+                                                    for (oid, label, ow, _) in &other_imgs {
+                                                        if ui
+                                                            .selectable_label(false, format!("{label}  ({ow:.2}\" wide)"))
+                                                            .on_hover_text("Match width while keeping this picture's natural proportions")
+                                                            .clicked()
+                                                        {
+                                                            copy_size_src = Some((*oid, label.clone(), true));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                        if !anchor.is_joined() {
+                                            ui.separator();
+                                            if icon_button(ui, &th, Icon::AlignLeft, "Align image left", align == Align::Left, true).clicked() {
+                                                align = Align::Left;
+                                            }
+                                            if icon_button(ui, &th, Icon::AlignCenter, "Center image", align == Align::Center, true).clicked() {
+                                                align = Align::Center;
+                                            }
+                                            if icon_button(ui, &th, Icon::AlignRight, "Align image right", align == Align::Right, true).clicked() {
+                                                align = Align::Right;
+                                            }
                                         }
                                     });
                                 });
                             });
                     });
 
-                if (w_in - img_snap.width_in).abs() > 0.002
+                if let Some((src_id, src_label, keep_aspect)) = copy_size_src {
+                    let applied = {
+                        let t = self.tab();
+                        t.checkpoint(EditKind::Other, now);
+                        let res = t.doc.copy_image_size(img_snap.id, src_id, keep_aspect);
+                        if res.is_some() {
+                            t.changed();
+                            t.scroll_to_caret = false;
+                        }
+                        res
+                    };
+                    if let Some((nw, nh)) = applied {
+                        self.toast(format!("Copied size ({nw:.2}×{nh:.2}\") from {src_label}"));
+                    }
+                } else if want_detach {
+                    let t = self.tab();
+                    t.checkpoint(EditKind::Other, now);
+                    if t.doc.detach_image_to_block(img_snap.id).is_some() {
+                        t.changed();
+                        t.scroll_to_caret = false;
+                        self.toast("Detached image to standalone paragraph".into());
+                    }
+                } else if want_join_neighbor {
+                    let joined = {
+                        let t = self.tab();
+                        t.checkpoint(EditKind::Other, now);
+                        let res = t.doc.join_image_to_neighbor(img_snap.id, anchor);
+                        if res.is_some() {
+                            t.changed();
+                            t.scroll_to_caret = false;
+                        }
+                        res
+                    };
+                    if joined.is_some() {
+                        self.toast(format!("Anchored image ({}) to paragraph — drag picture to move to any other paragraph", anchor.label()));
+                    } else {
+                        self.toast("Add a paragraph of text next to this image, or drag the image onto any paragraph to join it.".into());
+                    }
+                } else if (w_in - img_snap.width_in).abs() > 0.002
                     || (h_in - img_snap.height_in).abs() > 0.002
                     || caption != img_snap.caption
                     || align != cur_align
+                    || anchor != img_snap.anchor
+                    || valign != img_snap.valign
                 {
                     let kind = if caption != img_snap.caption { EditKind::Typing } else { EditKind::Other };
                     let t = self.tab();
@@ -3933,6 +5045,8 @@ impl eframe::App for App {
                         img.width_in = w_in;
                         img.height_in = h_in;
                         img.caption = caption;
+                        img.anchor = anchor;
+                        img.valign = valign;
                     }
                     if let Some(p) = t.doc.paras.get_mut(para_idx) {
                         p.fmt.align = align;
@@ -3993,10 +5107,137 @@ impl eframe::App for App {
         }
         dialogs::show(self, &ctx);
         crate::deps::show_settings_window(self, &ctx);
+        let mr_pal = self.mr_palette();
+        if let Some(sig) = crate::pdf_annot::show_signature_pad(&ctx, &mr_pal, &mut self.sig_pad) {
+            if let Some(pv) = self.tab().pdf_view.as_mut() {
+                pv.active_signature = Some(sig);
+                pv.annot_tool = crate::pdf_annot::PdfAnnotTool::Signature;
+            }
+            self.toast("Click anywhere on the PDF page to stamp your signature.".into());
+        }
+
+        // Phase 5: Writing Analytics & Session Word Goal modal + toast milestone
+        let mut goal_val = self.cfg.word_goal;
+        if let Some(jump_p) = crate::analytics::show_window(&ctx, &mr_pal, &mut self.analytics, &self.tabs[self.active].doc, &mut goal_val) {
+            self.act(Action::GoToPara(jump_p));
+        }
+        if goal_val != self.cfg.word_goal {
+            self.cfg.word_goal = goal_val;
+            self.save_config();
+        }
+        if self.cfg.word_goal > 0 && !self.analytics.goal_reached_toasted {
+            let (_, cur_words) = self.tab_ref().doc.counts(None);
+            if cur_words >= self.cfg.word_goal as usize {
+                self.analytics.goal_reached_toasted = true;
+                self.toasts.push(
+                    "Word Goal Reached!",
+                    format!("You hit your target of {} words ({} written).", self.cfg.word_goal, cur_words),
+                    modernrust::Role::Success,
+                    now,
+                );
+            }
+        }
+
+        // Phase 6: Document Compare / Redline Diff modal
+        if self.compare.open {
+            let other_tabs: Vec<(usize, String)> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != self.active)
+                .map(|(i, t)| (i, t.title()))
+                .collect();
+            let active_name = self.tab_ref().title();
+            let target_idx = self.compare.target_tab;
+            let other_doc = if target_idx != self.active {
+                self.tabs.get(target_idx).map(|t| &t.doc)
+            } else {
+                None
+            };
+            let cmp_act = crate::diff::show_window(
+                &ctx,
+                &mr_pal,
+                &mut self.compare,
+                &active_name,
+                &self.tabs[self.active].doc,
+                &other_tabs,
+                other_doc,
+            );
+            if let Some(act) = cmp_act {
+                match act {
+                    crate::diff::CompareAction::RevertToBase { para, text } => {
+                        let t = self.tab();
+                        t.checkpoint(EditKind::Other, now);
+                        crate::diff::apply_paragraph_text(&mut t.doc, para, &text);
+                        t.changed();
+                        self.toast(format!("Reverted paragraph {} to reference", para + 1));
+                    }
+                    crate::diff::CompareAction::AcceptRevised { para } => {
+                        self.toast(format!("Kept active paragraph {}", para + 1));
+                    }
+                }
+            }
+        }
+
+        // Phase 7: Templates Gallery & Text Snippets modal
+        if let Some(tpl) = crate::templates::show_window(&ctx, &mr_pal, &mut self.templates) {
+            let doc = crate::templates::instantiate_template(tpl);
+            let id = self.next_id;
+            self.next_id += 1;
+            let tab = Tab::new(id, tpl.title.to_string(), doc);
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.toast(format!("Created document from '{}' template", tpl.title));
+        }
+
+        // Phase 9: Smart Clipboard History Ring modal
+        if let Some((entry, plain_only)) = crate::writing_tools::show_clipboard_window(&ctx, &mr_pal, &mut self.clip_ring) {
+            if plain_only {
+                self.tab().insert(&entry.plain, now);
+            } else {
+                self.tab().paste(&entry.plain, entry.rich.as_ref(), now);
+            }
+        }
+
+        // Smart Chip Style & Color Designer modal
+        if self.chip_designer.open {
+            let author = self.tab_ref().doc.info.author.clone();
+            if let Some(chip_act) = crate::smart_chip::show_designer_window(
+                &ctx,
+                &mr_pal,
+                &mut self.chip_designer,
+                &mut self.cfg.chip_styles,
+                &author,
+            ) {
+                match chip_act {
+                    crate::smart_chip::ChipDesignerAction::ConfigChanged => {
+                        self.save_config();
+                    }
+                    crate::smart_chip::ChipDesignerAction::InsertChip(kind) => {
+                        self.save_config();
+                        self.insert_smart_chip(&kind, now);
+                        self.chip_designer.open = false;
+                    }
+                }
+            }
+        }
+
+        // Phase 10: Interactive Footnote Drawer & Citation Formatter modal
+        if self.fn_cit.open {
+            let fn_act = {
+                let t = &mut self.tabs[self.active];
+                crate::writing_tools::show_footnotes_citations_window(&ctx, &mr_pal, &mut self.fn_cit, &mut t.doc)
+            };
+            if let Some(act) = fn_act {
+                match act {
+                    crate::writing_tools::FootnoteCitationAction::InsertFootnote => self.act(Action::InsertFootnote),
+                    crate::writing_tools::FootnoteCitationAction::InsertText(txt) => self.act(Action::InsertText(txt)),
+                }
+            }
+        }
         self.draw_doc_loading_overlay(&ctx, &th);
         self.splash.show(&ctx);
 
-        let mr_pal = self.mr_palette();
         self.toasts.show(&ctx, &mr_pal);
 
         self.run_actions(&ctx);
@@ -4076,6 +5317,23 @@ mod tests {
             doc_load_queue: Vec::new(),
             splash: crate::splash::SplashState::new(false),
             dep_mgr: crate::deps::DepManagerState::default(),
+            sig_pad: crate::pdf_annot::SignaturePadState::default(),
+            split_tab: None,
+            split_ratio: 0.5,
+            split_sync_scroll: false,
+            split_last_primary_frac: 0.0,
+            slash_sel: 0,
+            slash_dismissed_pos: None,
+            analytics: crate::analytics::AnalyticsState::default(),
+            compare: crate::diff::CompareState::default(),
+            templates: crate::templates::TemplatesState::default(),
+            clip_ring: crate::writing_tools::ClipboardRing::default(),
+            fn_cit: crate::writing_tools::FootnotesCitationsState::default(),
+            chip_designer: crate::smart_chip::SmartChipDesignerState::default(),
+            md_source_open: false,
+            md_source_buf: String::new(),
+            md_source_synced_rev: 0,
+            md_source_tab_id: 0,
         };
 
         // Simulate fullscreen -> windowed -> narrow window resize sequence
@@ -4307,6 +5565,11 @@ mod tests {
             speller: None,
             mode: DocMode::Editing,
             shortcuts: ShortcutPreset::default(),
+            pdf_filter: crate::pdf::PdfReadFilter::Original,
+            pdf_matches: &[],
+            pdf_active_match: None,
+            two_page: false,
+            focus_mode: false,
         };
         let doc_id = egui::Id::unique("pdf-deselect-test");
         let mut cmds = Vec::new();
@@ -4382,5 +5645,19 @@ mod tests {
         assert_eq!(reloaded.footer_scope, HfScope::EvenOnly);
         assert_eq!(reloaded.header_first, "Cover — {title}");
         assert_eq!(reloaded.footer, "Strictly Confidential • Page {page} of {pages}");
+    }
+
+    #[test]
+    fn split_view_sync_scroll_and_tab_close_clamping() {
+        // Proportional sync scroll mapping
+        assert!((App::sync_scroll_offset(250.0, 1000.0, 2000.0) - 500.0).abs() < 0.01);
+        assert_eq!(App::sync_scroll_offset(0.0, 0.0, 500.0), 0.0);
+        assert!((App::sync_scroll_offset(1200.0, 1000.0, 600.0) - 600.0).abs() < 0.01);
+
+        // Verify split_tab clamping when closing tabs before, at, or after the split tab
+        assert_eq!(App::adjust_split_on_close(Some(2), 1, 2), Some(1));
+        assert_eq!(App::adjust_split_on_close(Some(1), 1, 1), None);
+        assert_eq!(App::adjust_split_on_close(Some(0), 2, 2), Some(0));
+        assert_eq!(App::adjust_split_on_close(None, 0, 1), None);
     }
 }

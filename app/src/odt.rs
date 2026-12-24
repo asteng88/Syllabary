@@ -843,6 +843,9 @@ fn read_inline_children(
                                     height_in: h_in,
                                     png_b64: crate::doc::base64_encode(raw),
                                     seamless: false,
+                                    anchor: crate::doc::ImageAnchor::Block,
+                                    valign: 0,
+                                    gap_pt: 12.0,
                                 });
                                 para.fmt.image_id = id;
                             }

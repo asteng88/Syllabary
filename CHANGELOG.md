@@ -2,6 +2,65 @@
 
 All notable changes to **Syllabary** are documented in this file.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+#### PDF Studio Overhaul
+- **PDF Reading Filters (`Original` | `Sepia` | `Night`):** Instant pixel-accurate theme filters in Exact PDF Read Mode (`pdf.rs`, `editor.rs`, `chrome.rs`) preserving crisp anti-aliased text and alpha transparency.
+- **Live `Ctrl+F` Search & Direct Text Selection/Copy in Exact PDF Read Mode:** Search with yellow/orange match highlights, next/prev match jumping, and direct click-drag text selection + `Ctrl+C` copy directly over exact PDF pages (`editor.rs`, `dialogs.rs`).
+- **PDF Page Thumbnail Rail & Page Organizer:** Left-hand visual thumbnail rail with page numbers, click-to-jump navigation, up/down page reordering, 90° rotation, page deletion, multi-page extraction to a new PDF, and PDF merging (`pdf.rs`, `editor.rs`, `chrome.rs`).
+- **PDF Markup, Handwritten Signature Pad & Permanent Redaction (`pdf_annot.rs`):** Draw freehand highlights, boxes, notes, and permanent black redactions (which strip underlying PDF text runs on export), plus a reusable **Handwritten Signature Pad** modal with saved signatures that stamp and burn permanently into exported PDFs.
+- **Two-Page Book Spread & Typewriter Focus Mode (`Ctrl+Shift+T`):** Side-by-side two-page book spread layout with automatic single-page fallback on narrow viewports, plus centered-caret typewriter focus mode (`layout.rs`, `editor.rs`, `chrome.rs`).
+- **Side-by-Side Split View with Sync Scroll:** Open a second document tab beside the active document with a draggable split divider and optional synchronized scrolling (`app.rs`, `chrome.rs`).
+
+#### Writing & Document Studio
+- **Slash Command Palette (`/`) & Floating Selection Mini-Toolbar:** Type `/` on any line for instant block insertion (Headings, Callouts, Code Block, Table, Horizontal Rule, Date, Page Break), and select text to reveal a floating `B | I | U | S | HL | Link | Note` quick-format strip (`editor.rs`, `app.rs`).
+- **GitHub-Style Callout / Admonition Blocks:** Full roundtrip support for `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, and `> [!CAUTION]` with accent stripes, tinted cards, and Markdown import/export (`doc.rs`, `markdown.rs`, `editor.rs`, `app.rs`).
+- **Syntax-Highlighted Code Blocks (`syntax.rs`):** Built-in tokenizer for Rust, Python, JavaScript/TypeScript, JSON, Shell, SQL, HTML/CSS, and C/C++ with an interactive language picker pill and one-click Copy button on the canvas (`syntax.rs`, `layout.rs`, `markdown.rs`, `editor.rs`).
+- **Outline Section Reordering & Collapsible Headings:** Collapse/expand heading sections directly in the document and reorder entire heading sections from the Outline sidebar (`doc.rs`, `editor.rs`, `chrome.rs`).
+- **Writing Analytics, Readability & Session Word-Goal Tracker (`analytics.rs`):** Flesch Reading Ease, Flesch-Kincaid grade level, estimated reading/speaking times, long-sentence jumper (> 30 words), and a live session word-goal progress bar with milestone toast notifications.
+- **Document Compare / Redline Diff Mode (`diff.rs`):** Compare the active document against any open tab or Version History snapshot with word-level green insertions / red strikethrough deletions and per-paragraph **Keep Active** / **Revert to Reference** actions.
+- **Templates Gallery & Reusable Text Snippets (`templates.rs`):** Built-in gallery of 6 structured document templates (Meeting Notes, Technical Manual, Project Proposal, Formal Letter, Modern Resume, Book Chapter) plus persistent auto-expanding text snippets (e.g., `;today`, `;sig`).
+- **Live Markdown Source ↔ WYSIWYG Split Mode:** Edit raw Markdown side-by-side with live bidirectional synchronization to the WYSIWYG document canvas (`app.rs`, `chrome.rs`).
+- **Smart Clipboard History Ring (`Ctrl+Shift+V`) & Footnote / Citation Manager (`writing_tools.rs`):** Persistent 20-item rich + plain clipboard history with search, interactive Footnote Drawer, and APA / MLA / Chicago / IEEE in-text citation and bibliography generator.
+
+#### Anchored Inline Images & Smart Chip Customization
+- **Anchored / Joined Inline Images (`ImageAnchor`):** Join pictures directly to paragraphs (`Block`, `Join Left`, `Join Right`, `Inline`) with vertical alignment (`Top` / `Mid` / `Bot`), magnetic drag-to-reanchor onto any paragraph so pictures always travel with their connected text, and WYSIWYG PDF export (`doc.rs`, `layout.rs`, `editor.rs`, `pdf.rs`).
+- **Picture `Copy Size from ▾`:** Match any picture's exact dimensions (or aspect-locked width) to any other picture in the document from the Floating Image Studio Bar (`doc.rs`, `app.rs`).
+- **Smart Chip Style & Color Designer + 30-Glyph Picker (`smart_chip.rs`):** Full per-chip customization including icon on/off toggle, **30 curated clickable glyphs** (plus custom glyph input), color block palettes, **transparent (no pill background)** mode, RGB color pickers, gradient pill fills, and font/size/bold/italic/underline/caps formatting—available both in the Designer modal and the live in-document `Chip:` popover.
+
+### Fixed
+- **Enter Exits Block Formatting:** Pressing `Enter` inside Callouts, Block Quotes, Code Blocks, Headings, or shaded/bordered blocks now cleanly resets the new paragraph to Default Text (`doc.rs`, `editor.rs`).
+- **Transparent Smart Chips Stay Editable:** Added persistent `CharStyle::chip_id` tracking so choosing **No pill background (transparent)** keeps smart chips recognized and editable whenever the caret is inside them (`doc.rs`, `smart_chip.rs`, `app.rs`).
+- **Floating Selection Strip Toggle Fix:** Fixed the floating `B / I / U / S / HL / Link / Note` strip unmounting on mouse-down before `.clicked()` could fire by gating visibility on active canvas drag-selection (`Tab::is_dragging_selection`) instead of raw `primary_down()` (`editor.rs`, `app.rs`).
+- **Right-Click Menu Overlap on Smart Chips:** Automatically hides the floating `Chip:` quick-style popover whenever the canvas right-click context menu is open (`editor.rs`, `app.rs`).
+- **Vertical Centering of Smart Chip & UI Emoji Glyphs:** Implemented ink-bounds vertical centering in Smart Chip pills (`smart_chip.rs`) and calibrated UI emoji fallback vertical offsets (`fonts.rs`) so icons align dead-center vertically with adjacent text across menus, pickers, and pills.
+- **PDF Thumbnail Sidebar Growth Loop & Status Page Count:** Fixed the left PDF thumbnail rail infinitely growing wider from left to right and corrected status bar page counts in Exact PDF mode (`chrome.rs`, `editor.rs`).
+- **Modal Window Sizing & Segmented Pill Switchers:** Fixed text overlap in segmented pill switchers by dynamically measuring option widths (`wide_segmented_pill` and `modernrust::segmented_pill`), enforced comfortable default and minimum sizes across all modal windows (Templates Gallery, Footnotes & Citation Manager, Clipboard History, Document Compare, Writing Analytics, Smart Chip Designer, Signature Pad, and Settings & Dependency Manager), and fixed the Smart Chip Designer preview expanding vertically.
+- **Linux / Cross-Platform Builds:** Exposed `markdown::from_markdown` outside `#[cfg(test)]` and verified zero compiler warnings on both Windows and Linux (Fedora).
+
+---
+
+## [0.3.1] - 2026-12-23
+
+### Added
+- **Smart Justification (Paragraph Composer):** Knuth-Plass-inspired multi-line paragraph composer that eliminates whitespace rivers, with a **Full / Smart** justification toggle in Settings and a dedicated Smart Justification toolbar icon.
+- **ModernUI Menu Bar & Duotone Icon Switch:** Upgraded top-level menus with ModernUI icons and added a live Duotone icon toggle in Settings.
+- **Crisp Font & MSAA Rendering:** Improved text crispness and high-DPI rendering fidelity across Markdown and rich documents.
+
+### Fixed
+- **CI macOS Runner Resilience:** Isolated the `macos-latest` CI job with `continue-on-error` so GitHub Releases publish reliably when Windows and Linux builds succeed.
+
+---
+
+## [0.3.0] - 2026-12-22
+
+### Added
+- **ModernUI Unified Theme System & Dependency Manager:** Upgraded to `egui 0.37` + `ModernUI` (`modernrust`) with live theme switching, Settings & Dependency Manager with live streaming logs and `scripts/update_deps.ps1`, optional startup splash screen toggle (default off), GFM Markdown rendering improvements, and automated GitHub Actions multi-platform release builds (Windows, Linux, macOS).
+
+---
+
 ## [0.2.8] - 2026-11-29
 
 ### Added

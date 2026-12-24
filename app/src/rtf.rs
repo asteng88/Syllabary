@@ -1468,6 +1468,9 @@ pub fn from_rtf(src: &str) -> Document {
                                                 caption: String::new(),
                                                 png_b64: String::new(),
                                                 seamless: false,
+                                                anchor: ImageAnchor::Block,
+                                                valign: 0,
+                                                gap_pt: 12.0,
                                             });
                                         }
                                         para.fmt.image_id = id;
@@ -1802,6 +1805,9 @@ fn finish_pict(doc: &mut Document, pict: &PictState) -> Option<DocImage> {
         caption: String::new(),
         png_b64: base64_encode(&pict.hex),
         seamless: false,
+        anchor: ImageAnchor::Block,
+        valign: 0,
+        gap_pt: 12.0,
     })
 }
 

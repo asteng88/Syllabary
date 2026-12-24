@@ -906,9 +906,42 @@ pub fn install(ctx: &egui::Context) -> FontBook {
     } else {
         defs.families.insert(FontFamily::Name("ui-bold".into()), egui_defaults);
     }
+    // UI-specific emoji fallback: Segoe UI (and system UI sans fonts) have taller ascenders than
+    // square emoji em-boxes, which causes unadjusted emoji to ride ~2-4px high in UI labels/menus.
+    // Shift UI emoji fallbacks slightly downward via FontTweak while leaving document font chains
+    // (`sym:*`) untouched since document fonts already align vertically within ±0.5px.
+    let mut ui_emoji_keys: Vec<String> = Vec::new();
     for f in &fallbacks {
-        if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
-            list.push(f.clone());
+        if f.contains("emoji") || f.contains("noto-color") {
+            if let Some(orig) = defs.font_data.get(f) {
+                let mut ui_d = (**orig).clone();
+                ui_d.tweak.y_offset_factor = 0.22;
+                let ui_key = format!("ui:{f}");
+                defs.font_data.insert(ui_key.clone(), Arc::new(ui_d));
+                ui_emoji_keys.push(ui_key);
+            }
+        }
+    }
+    if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
+        let insert_at = if book.ui_loaded { 1 } else { 0 };
+        for (i, k) in ui_emoji_keys.iter().enumerate() {
+            list.insert(insert_at + i, k.clone());
+        }
+        for f in &fallbacks {
+            if !f.contains("emoji") && !f.contains("noto-color") {
+                list.push(f.clone());
+            }
+        }
+    }
+    if let Some(list) = defs.families.get_mut(&FontFamily::Name("ui-bold".into())) {
+        let insert_at = usize::from(!list.is_empty());
+        for (i, k) in ui_emoji_keys.iter().enumerate() {
+            list.insert(insert_at + i, k.clone());
+        }
+        for f in &fallbacks {
+            if !f.contains("emoji") && !f.contains("noto-color") {
+                list.push(f.clone());
+            }
         }
     }
     ctx.set_fonts(defs);
@@ -977,5 +1010,58 @@ mod tests {
         assert!((1.0..=1.5).contains(&total), "unexpected Word single-line em ratio: {m:?} (sum={total})");
         let (bytes, _, _) = font_file_bytes(DEFAULT_FONT, false, false).expect("default font bytes readable");
         assert!(bytes.len() > 1024);
+    }
+
+    #[test]
+    fn emoji_glyphs_vertically_centered_with_text() {
+        let ctx = egui::Context::default();
+        let mut book = FontBook::default();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            book = install(&ctx);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(Default::default(), |_ui| {
+            ctx.fonts_mut(|fonts| {
+                let (doc_fam, _) = book.family(DEFAULT_FONT, false, false);
+                for (label, fam, sz, max_diff) in [
+                    ("Proportional 10.5", FontFamily::Proportional, 10.5_f32, 1.5_f32),
+                    ("Proportional 14.0", FontFamily::Proportional, 14.0_f32, 2.6_f32),
+                    ("DocFont 14.0", doc_fam, 14.0_f32, 1.5_f32),
+                ] {
+                    for sample in ["📅 Dec 24, 2026", "🔥 High priority", "🟢 Approved", "👤 @Team Member"] {
+                        let g = fonts.layout_no_wrap(
+                            sample.to_string(),
+                            egui::FontId::new(sz, fam.clone()),
+                            egui::Color32::BLACK,
+                        );
+                        let glyphs = &g.rows[0].row.glyphs;
+                        let emoji_g = &glyphs[0];
+                        if emoji_g.uv_rect.is_nothing() {
+                            continue;
+                        }
+                        let emoji_cy = emoji_g.pos.y + emoji_g.uv_rect.offset.y + emoji_g.uv_rect.size.y * 0.5;
+                        let mut t_top = f32::INFINITY;
+                        let mut t_bot = f32::NEG_INFINITY;
+                        for gl in &glyphs[1..] {
+                            if gl.chr.is_ascii_alphanumeric() && !gl.uv_rect.is_nothing() {
+                                let top = gl.pos.y + gl.uv_rect.offset.y;
+                                let bot = top + gl.uv_rect.size.y;
+                                t_top = t_top.min(top);
+                                t_bot = t_bot.max(bot);
+                            }
+                        }
+                        if t_top.is_finite() && t_bot.is_finite() {
+                            let text_cy = 0.5 * (t_top + t_bot);
+                            let diff = (emoji_cy - text_cy).abs();
+                            assert!(
+                                diff <= max_diff,
+                                "[{label}] {sample:?}: emoji center {emoji_cy:.2} vs text center {text_cy:.2} (diff={diff:.2} > {max_diff:.2})"
+                            );
+                        }
+                    }
+                }
+            });
+        });
+        out.textures_delta.clear();
     }
 }
