@@ -1151,6 +1151,8 @@ fn search_menus_dialog(app: &mut App, ctx: &egui::Context, open: &mut bool, quer
         (Icon::NavPane, "View > Show document outline", "", Action::ToggleNav),
         (Icon::Comment, "View > Show comments & suggestions", "", Action::ToggleComments),
         (Icon::Pageless, "View > Toggle Pageless / Pages mode", "", Action::TogglePageless),
+        (Icon::TwoPage, "View > Toggle Two-page layout", "", Action::ToggleTwoPageSpread),
+        (Icon::Carousel, "View > Toggle Carousel document view", "", Action::ToggleCarouselView),
         (Icon::ZoomIn, "View > Zoom: Fit page width", "", Action::ZoomMode(ZoomMode::PageWidth)),
         (Icon::ZoomIn, "View > Zoom: Fit margin width", "", Action::ZoomMode(ZoomMode::MarginWidth)),
         (Icon::ZoomOut, "View > Zoom: Full page", "", Action::ZoomMode(ZoomMode::FullPage)),

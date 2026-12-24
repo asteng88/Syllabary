@@ -2,6 +2,33 @@
 
 All notable changes to **Syllabary** are documented in this file.
 
+## [0.4.1] - 2026-12-24
+
+### Added
+
+#### Multi-Page Document Layouts & Interactive Carousel View
+- **Carousel Document View (Time Machine / Cover Flow Style):** Browse multi-page documents and Exact PDFs with the active editable page centered at full fidelity while **2–4 progressively smaller receding pages** fan out to the right (adapting dynamically to available viewport width). Scroll the mouse wheel / trackpad or click any receding page to smoothly animate it to the center for immediate editing as earlier pages glide to the left (`layout.rs`, `editor.rs`, `app.rs`).
+- **Real Scaled Page Rendering & Depth Effects:** Side carousel pages render genuine scaled document content (text, highlights, tables, images, headers, and footers) via GPU-friendly `TSTransform` with painter's-order overlap, inner-edge occlusion shading, atmospheric depth dimming, hover elevation, and floating page badges (`editor.rs`).
+- **Studio Carousel Navigation HUD:** Floating bottom capsule with symmetrically centered `"Page X of N"` counter, clickable quick-jump page dots (for documents up to 12 pages), and custom anti-aliased vector chevron arrow buttons inside circular hoverable controls (`editor.rs`).
+- **Dedicated Status Bar Layout Icon Cluster:** Added custom duotone vector icons (`Icon::TwoPage` and `Icon::Carousel`) directly alongside **Full Page** and **Page Width** in the status bar (`icons.rs`, `chrome.rs`), plus matching entries in the **View** menu and Command Palette (`dialogs.rs`).
+- **Smart Auto-Fit Zoom & View Mode Persistence:** Toggling **Two-Page Layout** or **Carousel View** automatically fits pages cleanly to the viewport, restores your previous zoom when returning to Single-page layout, and persists `PageViewMode` across sessions (`app.rs`).
+
+### Fixed
+
+#### Two-Page Layout & Document Tab UX
+- **Reliable Two-Page Side-by-Side Layout:** Fixed two-page mode silently collapsing back to single-column layout at 100% zoom on standard laptop/desktop viewports for both reflowable documents and Exact PDFs (`layout.rs`, `editor.rs`, `app.rs`).
+- **Accurate 2D Hit-Testing & Active Ruler Alignment:** Replaced single-axis page hit-testing with 2D nearest-page hit-testing in `Tab::hit` so clicking, selecting, and editing on the right-hand page lands accurately, and aligned the horizontal ruler and status bar page counter with whichever page (left or right) holds the caret (`editor.rs`, `chrome.rs`).
+- **Always-Visible Document Tab Close (`×`) Button:** Document tab pills now always include a close `×` button—even when only a single document is open—so users can close any document cleanly in one click (`chrome.rs`).
+
+#### macOS App Icon, DMG Packaging & Gatekeeper Fixes
+- **macOS Native Retina App & Document Icons:** Fixed the GitHub Actions macOS workflow omitting `CFBundleIconFile` and `Contents/Resources/*.icns`; the CI pipeline now builds an Apple-native multi-resolution Retina `syllabary.icns` via `sips` + `iconutil` from the 1024×1024 master PNG and bundles all document-type `.icns` icons with `CFBundleDocumentTypes` in `Info.plist` (`.github/workflows/release.yml`).
+- **Fixed macOS "Damaged Package / Eject Disk Image" DMG Bug:** Fixed two packaging flaws in the macOS release workflow:
+  1. Staged `Syllabary.app` inside a parent `dist/dmg-stage/` directory alongside an `Applications` symlink instead of passing `Syllabary.app` directly to `hdiutil -srcfolder` (which previously flattened `Contents/` into the DMG root).
+  2. Added extended-attribute stripping (`xattr -cr`), full bundle code-signing (`codesign --force --deep --sign -`, with automatic Developer ID signing & `notarytool` notarization/stapling when Apple signing secrets are configured), and strict `codesign --verify` + `hdiutil verify` checks in CI.
+  - *Note for Apple Silicon macOS users:* Because open-source releases are ad-hoc signed without a paid Apple Developer ID notarization ticket, if macOS Gatekeeper warns on first launch after downloading via a browser, drag `Syllabary.app` to **Applications** and run `xattr -cr /Applications/Syllabary.app` once in Terminal (instructions are also included inside the DMG).
+
+---
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

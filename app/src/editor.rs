@@ -510,6 +510,10 @@ pub struct Tab {
     pub canvas_w: f32,
     pub saved_rev: u64,
     pub current_page: usize,
+    pub carousel_page: usize,
+    pub carousel_anim: f32,
+    carousel_wheel_acc: f32,
+    pub carousel_vscroll: f32,
     ctx_pos: Option<Pos>,
     pub versions: Vec<DocVersion>,
     pub selected_image: Option<u64>,
@@ -610,6 +614,7 @@ pub struct ViewOpts<'a> {
     pub pdf_matches: &'a [PdfSearchMatch],
     pub pdf_active_match: Option<usize>,
     pub two_page: bool,
+    pub carousel: bool,
     pub focus_mode: bool,
 }
 
@@ -736,6 +741,10 @@ impl Tab {
             canvas_w: 0.0,
             saved_rev: 1,
             current_page: 0,
+            carousel_page: 0,
+            carousel_anim: 0.0,
+            carousel_wheel_acc: 0.0,
+            carousel_vscroll: 0.0,
             ctx_pos: None,
             versions: vec![initial_ver],
             selected_image: None,
@@ -1747,16 +1756,60 @@ impl Tab {
         Some(Pos::new(line.para, line.start))
     }
 
+    pub fn sync_carousel_to_current(&mut self) {
+        let max_p = self.cached_pages().saturating_sub(1);
+        self.carousel_page = self.current_page.min(max_p);
+        self.carousel_anim = self.carousel_page as f32;
+        self.carousel_wheel_acc = 0.0;
+        self.carousel_vscroll = 0.0;
+    }
+
     fn hit(&self, lay: &PageLayout, canvas: Rect, p: Pos2) -> Pos {
         if lay.lines.is_empty() {
             return Pos::default();
         }
         let local = p - canvas.min;
-        let stride = lay.page_size.y + PAGE_GAP;
-        let k = (((local.y - PAGE_GAP) / stride).floor().max(0.0) as usize).min(lay.pages - 1);
-        let po = lay.page_origin(k, canvas.width());
-        let cx = local.x - po.x - lay.content_offset.x;
-        let cy = local.y - po.y - lay.content_offset.y;
+        // Find the page whose rectangle contains `local`, or the closest page in 2D distance
+        // so both single-column and two-page side-by-side layouts hit-test accurately.
+        let mut best_k = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for pg in 0..lay.pages {
+            let po = lay.page_origin(pg, canvas.width());
+            let pr = Rect::from_min_size(po, lay.page_size);
+            let dx = if local.x < pr.min.x {
+                pr.min.x - local.x
+            } else if local.x > pr.max.x {
+                local.x - pr.max.x
+            } else {
+                0.0
+            };
+            let dy = if local.y < pr.min.y {
+                pr.min.y - local.y
+            } else if local.y > pr.max.y {
+                local.y - pr.max.y
+            } else {
+                0.0
+            };
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_k = pg;
+                if d2 == 0.0 {
+                    break;
+                }
+            }
+        }
+        let po = lay.page_origin(best_k, canvas.width());
+        let page_rect = Rect::from_min_size(canvas.min + po.to_vec2(), lay.page_size);
+        self.hit_on_page(lay, best_k, page_rect, p)
+    }
+
+    fn hit_on_page(&self, lay: &PageLayout, k: usize, page_rect: Rect, p: Pos2) -> Pos {
+        if lay.lines.is_empty() {
+            return Pos::default();
+        }
+        let cx = p.x - page_rect.min.x - lay.content_offset.x;
+        let cy = p.y - page_rect.min.y - lay.content_offset.y;
 
         // If the click lands inside a table cell on page `k`, prefer lines belonging to that cell
         let hit_cell = lay
@@ -2318,6 +2371,10 @@ impl Tab {
         let raster_scale = (px_per_pt * ppp).clamp(0.5, 4.0);
         let scale_key = (raster_scale * 100.0).round() as u32;
 
+        if opts.carousel {
+            return self.show_pdf_carousel(ui, opts, is_edit, adding_box, annot_tool, px_per_pt, raster_scale, scale_key);
+        }
+
         let mut total_h = PAGE_GAP;
         let mut max_w = avail_w;
         // (page_idx, page_size, x_offset_in_canvas, y_offset_in_canvas)
@@ -2333,15 +2390,14 @@ impl Tab {
                         let (rw, rh) = pv.page_dims_pt[i + 1];
                         let rsz = vec2(rw * px_per_pt, rh * px_per_pt);
                         let spread_w = lsz.x + PAGE_GAP + rsz.x;
-                        if avail_w >= spread_w + PAGE_GAP * 2.0 {
-                            max_w = max_w.max(spread_w + PAGE_GAP * 2.0);
-                            let base_x = ((avail_w - spread_w) * 0.5).max(PAGE_GAP);
-                            page_rects.push((i, lsz, Some(base_x), total_h));
-                            page_rects.push((i + 1, rsz, Some(base_x + lsz.x + PAGE_GAP), total_h));
-                            total_h += lsz.y.max(rsz.y) + PAGE_GAP;
-                            i += 2;
-                            continue;
-                        }
+                        let row_w = (spread_w + PAGE_GAP * 2.0).max(avail_w);
+                        max_w = max_w.max(row_w);
+                        let base_x = ((row_w - spread_w) * 0.5).max(PAGE_GAP);
+                        page_rects.push((i, lsz, Some(base_x), total_h));
+                        page_rects.push((i + 1, rsz, Some(base_x + lsz.x + PAGE_GAP), total_h));
+                        total_h += lsz.y.max(rsz.y) + PAGE_GAP;
+                        i += 2;
+                        continue;
                     }
                     max_w = max_w.max(lsz.x + PAGE_GAP * 2.0);
                     page_rects.push((i, lsz, None, total_h));
@@ -3227,6 +3283,1523 @@ impl Tab {
         (resp, None)
     }
 
+    // ── Carousel View (Apple Time Machine / Cover Flow) ─────
+
+    fn advance_carousel_anim(&mut self, ui: &egui::Ui, num_pages: usize) {
+        let max_p = num_pages.saturating_sub(1);
+        self.carousel_page = self.carousel_page.min(max_p);
+        self.carousel_anim = self.carousel_anim.clamp(0.0, max_p as f32);
+        let target = self.carousel_page as f32;
+        if (self.carousel_anim - target).abs() > 0.002 {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let alpha = 1.0 - (-12.0 * dt).exp();
+            self.carousel_anim += (target - self.carousel_anim) * alpha;
+            if (self.carousel_anim - target).abs() <= 0.002 {
+                self.carousel_anim = target;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.carousel_anim = target;
+        }
+    }
+
+    /// Consumes mouse-wheel / trackpad scroll inside Carousel View and returns `Some(new_page)`
+    /// when a page transition should occur.
+    fn handle_carousel_wheel(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: Rect,
+        center_rect: Option<Rect>,
+        max_vscroll: f32,
+        num_pages: usize,
+    ) -> Option<usize> {
+        if num_pages <= 1 {
+            return None;
+        }
+        let (hover_pos, mod_zoom, wheel_events) = ui.input(|i| {
+            let mut evs = Vec::new();
+            for ev in &i.events {
+                if let Event::MouseWheel { unit, delta, .. } = *ev {
+                    evs.push((unit, delta));
+                }
+            }
+            (i.pointer.hover_pos(), i.modifiers.command || i.modifiers.ctrl, evs)
+        });
+        if mod_zoom || wheel_events.is_empty() {
+            return None;
+        }
+        let hp = hover_pos?;
+        if !viewport.contains(hp) {
+            return None;
+        }
+
+        let over_center = center_rect.is_some_and(|r| r.contains(hp));
+        let mut step: isize = 0;
+
+        for (unit, delta) in wheel_events {
+            match unit {
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                    // Horizontal scroll always navigates pages; vertical scroll over a tall
+                    // zoomed-in center page scrolls vertically until hitting top/bottom bounds.
+                    if delta.x.abs() >= 0.2 {
+                        step += if delta.x > 0.0 { 1 } else { -1 };
+                    } else if delta.y.abs() >= 0.2 {
+                        if max_vscroll > 2.0 && over_center {
+                            let scroll_px = -delta.y * 28.0;
+                            let prev = self.carousel_vscroll;
+                            self.carousel_vscroll = (self.carousel_vscroll + scroll_px).clamp(0.0, max_vscroll);
+                            let hit_bottom = scroll_px > 0.0 && prev >= max_vscroll - 1.0;
+                            let hit_top = scroll_px < 0.0 && prev <= 1.0;
+                            if hit_bottom {
+                                step += 1;
+                            } else if hit_top {
+                                step -= 1;
+                            }
+                        } else {
+                            // Standard scroll wheel: scroll down (delta.y < 0) advances to the next page
+                            // on the right so pages glide to the left.
+                            step += if delta.y < 0.0 { 1 } else { -1 };
+                        }
+                    }
+                }
+                egui::MouseWheelUnit::Point => {
+                    if max_vscroll > 2.0 && over_center && delta.y.abs() >= delta.x.abs() {
+                        let scroll_px = -delta.y;
+                        let prev = self.carousel_vscroll;
+                        self.carousel_vscroll = (self.carousel_vscroll + scroll_px).clamp(0.0, max_vscroll);
+                        let hit_bottom = scroll_px > 0.0 && prev >= max_vscroll - 1.0;
+                        let hit_top = scroll_px < 0.0 && prev <= 1.0;
+                        if hit_bottom || hit_top {
+                            self.carousel_wheel_acc += scroll_px;
+                        } else {
+                            self.carousel_wheel_acc = 0.0;
+                        }
+                    } else {
+                        let primary = if delta.x.abs() > delta.y.abs() { -delta.x } else { -delta.y };
+                        self.carousel_wheel_acc += primary;
+                    }
+                    const THRESHOLD: f32 = 64.0;
+                    while self.carousel_wheel_acc >= THRESHOLD {
+                        step += 1;
+                        self.carousel_wheel_acc -= THRESHOLD;
+                    }
+                    while self.carousel_wheel_acc <= -THRESHOLD {
+                        step -= 1;
+                        self.carousel_wheel_acc += THRESHOLD;
+                    }
+                }
+            }
+        }
+
+        if step != 0 {
+            let max_p = num_pages.saturating_sub(1) as isize;
+            let next = (self.carousel_page as isize + step).clamp(0, max_p) as usize;
+            if next != self.carousel_page {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    fn select_carousel_page(&mut self, target_page: usize, lay: &PageLayout, ui: &egui::Ui, focus_id: egui::Id) {
+        let clamped = target_page.min(lay.pages.saturating_sub(1));
+        self.carousel_page = clamped;
+        self.current_page = clamped;
+        self.carousel_vscroll = 0.0;
+        self.carousel_wheel_acc = 0.0;
+        self.selected_image = None;
+        // Move caret onto the newly centered page so the user can edit it immediately
+        let cur_caret = self.doc.clamp(self.caret);
+        let cur_line = lay.line_of(cur_caret.p, cur_caret.c);
+        let caret_page = lay.lines.get(cur_line).map_or(0, |l| l.page);
+        if caret_page != clamped {
+            if let Some(line) = lay.lines.iter().find(|l| l.page >= clamped) {
+                let pos = Pos::new(line.para, line.start);
+                self.set_caret(pos, false);
+                self.scroll_to_caret = false;
+            }
+        }
+        ui.memory_mut(|m| m.request_focus(focus_id));
+        ui.ctx().request_repaint();
+    }
+
+    fn paint_carousel_depth_effects(
+        painter: &egui::Painter,
+        rect: Rect,
+        dist: f32,
+        opacity: f32,
+        hovered: bool,
+        page_num: usize,
+        th: &Theme,
+    ) {
+        let abs_d = dist.abs();
+        if abs_d <= 0.04 {
+            return;
+        }
+        // Subtle inner-edge occlusion gradient where the card tucks behind its closer neighbor
+        let grad_w = (rect.width() * 0.14).clamp(10.0, 32.0);
+        let max_shadow_a = ((48.0 + abs_d * 10.0).min(85.0) * opacity) as u8;
+        let dark_edge = Color32::from_black_alpha(max_shadow_a);
+        let clear = Color32::from_black_alpha(0);
+        let (g_rect, left_col, right_col) = if dist > 0.0 {
+            (
+                Rect::from_min_max(rect.min, pos2((rect.min.x + grad_w).min(rect.max.x), rect.max.y)),
+                dark_edge,
+                clear,
+            )
+        } else {
+            (
+                Rect::from_min_max(pos2((rect.max.x - grad_w).max(rect.min.x), rect.min.y), rect.max),
+                clear,
+                dark_edge,
+            )
+        };
+        let mut mesh = egui::Mesh::default();
+        let uv = egui::epaint::WHITE_UV;
+        mesh.vertices.push(egui::epaint::Vertex { pos: g_rect.left_top(), uv, color: left_col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: g_rect.right_top(), uv, color: right_col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: g_rect.right_bottom(), uv, color: right_col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: g_rect.left_bottom(), uv, color: left_col });
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        painter.add(egui::Shape::mesh(mesh));
+
+        // Atmospheric perspective depth veil (recedes gently into workspace; brightens on hover)
+        let base_veil = (abs_d * 0.085).clamp(0.0, 0.30);
+        let veil_alpha = if hovered { base_veil * 0.35 } else { base_veil } * opacity;
+        if veil_alpha > 0.01 {
+            let [wr, wg, wb, _] = th.workspace.to_array();
+            painter.rect_filled(
+                rect,
+                2.0,
+                Color32::from_rgba_unmultiplied(wr, wg, wb, (veil_alpha * 255.0) as u8),
+            );
+        }
+
+        // Crisp card border (accent highlight on hover)
+        if hovered {
+            painter.rect_stroke(rect, 2.5, Stroke::new(2.0, th.accent), StrokeKind::Outside);
+            let badge_w = 60.0_f32.min((rect.width() - 8.0).max(36.0));
+            let badge_x = if dist > 0.0 {
+                (rect.max.x - badge_w - 6.0).max(rect.min.x + 4.0)
+            } else {
+                (rect.min.x + 6.0).min((rect.max.x - badge_w - 4.0).max(rect.min.x))
+            };
+            let badge = Rect::from_min_size(pos2(badge_x, rect.min.y + 8.0), vec2(badge_w, 20.0));
+            painter.rect_filled(badge, 6.0, th.accent);
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Page {page_num}"),
+                egui::FontId::proportional(10.5),
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.0, th.page_border.gamma_multiply(opacity)),
+                StrokeKind::Inside,
+            );
+            // Subtle outer-corner page number tag for quick orientation
+            if abs_d >= 0.45 && rect.height() > 90.0 && opacity > 0.35 {
+                let tag_w = 24.0;
+                let tag_x = if dist > 0.0 {
+                    rect.max.x - tag_w - 6.0
+                } else {
+                    rect.min.x + 6.0
+                };
+                let tag = Rect::from_min_size(pos2(tag_x, rect.max.y - 22.0), vec2(tag_w, 16.0));
+                painter.rect_filled(
+                    tag,
+                    4.0,
+                    Color32::from_black_alpha((90.0 * opacity) as u8),
+                );
+                painter.text(
+                    tag.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{page_num}"),
+                    egui::FontId::proportional(9.5),
+                    Color32::from_white_alpha((225.0 * opacity) as u8),
+                );
+            }
+        }
+    }
+
+    fn paint_carousel_hud(&self, ui: &mut egui::Ui, viewport: Rect, num_pages: usize, th: &Theme) -> Option<usize> {
+        let mut jump_to: Option<usize> = None;
+        let active = self.carousel_page.min(num_pages.saturating_sub(1));
+        let show_dots = num_pages > 1 && num_pages <= 12;
+        let label_txt = if num_pages <= 1 {
+            "Page 1 of 1 · Add pages to browse carousel".to_string()
+        } else {
+            format!("Page {} of {}", active + 1, num_pages)
+        };
+
+        let label_font = egui::FontId::proportional(12.0);
+        let label_galley = ui.fonts_mut(|f| f.layout_no_wrap(label_txt.clone(), label_font, th.text));
+        let label_w = label_galley.rect.width();
+
+        let dot_gap = 4.0_f32;
+        let dots_w = if show_dots {
+            (num_pages.saturating_sub(1) as f32) * (7.0 + dot_gap) + 16.0
+        } else {
+            0.0
+        };
+        let content_w = if show_dots { label_w + 10.0 + dots_w } else { label_w };
+        let arrow_slot_w = if num_pages > 1 { 24.0 } else { 0.0 };
+        let side_pad = if num_pages > 1 { 10.0 } else { 14.0 };
+        let pill_w = (content_w + arrow_slot_w * 2.0 + side_pad * 2.0 + if num_pages > 1 { 8.0 } else { 0.0 })
+            .min((viewport.width() - 24.0).max(150.0));
+        let pill_h = 30.0;
+        let pill_r = Rect::from_center_size(
+            pos2(viewport.center().x, viewport.max.y - 21.0),
+            vec2(pill_w, pill_h),
+        );
+
+        let painter = ui.painter();
+        painter.rect_filled(pill_r.translate(vec2(0.0, 2.0)), 15.0, Color32::from_black_alpha(34));
+        painter.rect_filled(pill_r, 15.0, th.surface_elevated);
+        painter.rect_stroke(pill_r, 15.0, Stroke::new(1.0, th.border), StrokeKind::Inside);
+
+        let cy = pill_r.center().y;
+        let paint_chevron_btn = |ui: &mut egui::Ui, center: Pos2, is_left: bool, enabled: bool, tip: &str, id_key: &str| -> bool {
+            let btn_r = Rect::from_center_size(center, vec2(22.0, 22.0));
+            let sense = if enabled { Sense::click() } else { Sense::hover() };
+            let mut resp = ui.interact(btn_r, ui.make_persistent_id(("carousel_hud", self.id, id_key)), sense);
+            if enabled {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            let hovered = enabled && resp.hovered();
+            let pressed = enabled && resp.is_pointer_button_down_on();
+            if pressed {
+                ui.painter().circle_filled(center, 10.5, th.accent.gamma_multiply(0.24));
+            } else if hovered {
+                ui.painter().circle_filled(center, 10.5, th.hover);
+            }
+            let stroke_col = if !enabled {
+                th.subtle.gamma_multiply(0.35)
+            } else if hovered {
+                th.accent
+            } else {
+                th.text.gamma_multiply(0.88)
+            };
+            let dx = if is_left { -2.2 } else { 2.2 };
+            let pts = vec![
+                pos2(center.x - dx, center.y - 4.4),
+                pos2(center.x + dx, center.y),
+                pos2(center.x - dx, center.y + 4.4),
+            ];
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.75, stroke_col)));
+            resp.on_hover_text(tip).clicked() && enabled
+        };
+
+        if num_pages > 1 {
+            let left_c = pos2(pill_r.min.x + 16.0, cy);
+            if paint_chevron_btn(ui, left_c, true, active > 0, "Previous page (Scroll up)", "prev") {
+                jump_to = Some(active.saturating_sub(1));
+            }
+            let right_c = pos2(pill_r.max.x - 16.0, cy);
+            if paint_chevron_btn(ui, right_c, false, active + 1 < num_pages, "Next page (Scroll down)", "next") {
+                jump_to = Some((active + 1).min(num_pages - 1));
+            }
+        }
+
+        // Center the label (and optional page dots) symmetrically inside the pill
+        let start_x = pill_r.center().x - content_w * 0.5;
+        let text_pos = pos2(start_x, cy - label_galley.rect.height() * 0.5);
+        ui.painter().galley(snap_pos(text_pos, ui.ctx().pixels_per_point()), label_galley, th.text);
+
+        if show_dots {
+            let mut dx = start_x + label_w + 10.0;
+            for k in 0..num_pages {
+                let is_act = k == active;
+                let dot_w = if is_act { 16.0 } else { 7.0 };
+                let dr = Rect::from_min_size(pos2(dx, cy - 8.0), vec2(dot_w, 16.0));
+                let dresp = ui
+                    .interact(dr, ui.make_persistent_id(("carousel_dot", self.id, k)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let col = if is_act {
+                    th.accent
+                } else if dresp.hovered() {
+                    th.accent.gamma_multiply(0.65)
+                } else {
+                    th.subtle.gamma_multiply(0.42)
+                };
+                let dot_pill = Rect::from_center_size(dr.center(), vec2(dot_w, 6.0));
+                ui.painter().rect_filled(dot_pill, 3.0, col);
+                if dresp.on_hover_text(format!("Go to Page {}", k + 1)).clicked() {
+                    jump_to = Some(k);
+                }
+                dx += dot_w + dot_gap;
+            }
+        }
+        jump_to
+    }
+
+    /// Renders a real reflowable page at arbitrary uniform `scale` via `TSTransform`
+    /// (zero font-atlas thrashing, crisp scaled text, tables, highlights, images, headers & footers).
+    #[expect(clippy::too_many_arguments, reason = "Internal scaled page renderer needs layout, geometry, and theme state")]
+    fn paint_scaled_page_preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        lay: &PageLayout,
+        page_k: usize,
+        page_rect: Rect,
+        scale: f32,
+        opacity: f32,
+        opts: &ViewOpts,
+    ) {
+        let th = opts.theme;
+        let page_bg_raw = layout::color(self.doc.page.background);
+        let page_bg_raw = if th.dark && self.doc.page.background == [255, 255, 255] {
+            Color32::from_rgb(250, 250, 248)
+        } else {
+            page_bg_raw
+        };
+        let page_bg = page_bg_raw.gamma_multiply(opacity);
+
+        // Soft layered card shadow
+        for (spread, alpha) in [(7.0, 9u8), (3.5, 16), (1.5, 24)] {
+            let s_sp = spread * scale.max(0.45);
+            painter.rect_filled(
+                page_rect.translate(vec2(0.0, s_sp * 0.65)).expand(s_sp * 0.45),
+                3.0,
+                Color32::from_black_alpha((alpha as f32 * opacity) as u8),
+            );
+        }
+        painter.rect_filled(page_rect, 2.0, page_bg);
+
+        let xform = egui::emath::TSTransform::new(page_rect.min.to_vec2(), scale);
+        let page_clip = page_rect.intersect(painter.clip_rect());
+        if !page_clip.is_positive() {
+            return;
+        }
+        let pp = painter.with_clip_rect(page_clip);
+        let content_min = lay.content_offset.to_pos2();
+        let pt = lay.ppi / 72.0;
+
+        // Headers & Footers
+        if opts.header_footer && !lay.draft {
+            if let Some(hdr_txt) = self.doc.resolved_header_text(page_k, lay.pages) {
+                let gal = ui.ctx().fonts_mut(|f| layout::hf_galley(f, opts.book, &self.doc, false, &hdr_txt, lay.ppi));
+                let gw = gal.rect.width();
+                let gh = gal.rect.height();
+                let hx = match self.doc.header_align {
+                    Align::Left | Align::Justify => content_min.x,
+                    Align::Center => content_min.x + (lay.content_size.x - gw) * 0.5,
+                    Align::Right => (content_min.x + lay.content_size.x - gw).max(content_min.x),
+                };
+                let hy = layout::hf_y(&self.doc, lay, false, gh);
+                let mut ts = egui::epaint::TextShape::new(pos2(hx, hy), gal, Color32::BLACK).with_opacity_factor(opacity);
+                ts.transform(xform);
+                pp.add(egui::Shape::Text(ts));
+            }
+            if let Some(foot) = self.doc.resolved_footer_text(page_k, lay.pages) {
+                let gal = ui.ctx().fonts_mut(|f| layout::hf_galley(f, opts.book, &self.doc, true, &foot, lay.ppi));
+                let gw = gal.rect.width();
+                let gh = gal.rect.height();
+                let fx = match self.doc.footer_align {
+                    Align::Left | Align::Justify => content_min.x,
+                    Align::Center => content_min.x + (lay.content_size.x - gw) * 0.5,
+                    Align::Right => (content_min.x + lay.content_size.x - gw).max(content_min.x),
+                };
+                let fy = layout::hf_y(&self.doc, lay, true, gh);
+                let mut ts = egui::epaint::TextShape::new(pos2(fx, fy), gal, Color32::BLACK).with_opacity_factor(opacity);
+                ts.transform(xform);
+                pp.add(egui::Shape::Text(ts));
+            }
+        }
+
+        // Table cells
+        for cell in lay.cells.iter().filter(|c| c.page == page_k) {
+            let local_cr = cell.rect.translate(lay.content_offset);
+            let cr = Rect::from_min_max(xform * local_cr.min, xform * local_cr.max);
+            if let Some(rgb) = cell.shading {
+                pp.rect_filled(cr, 0.0, layout::color(rgb).gamma_multiply(opacity));
+            }
+        }
+        for cell in lay.cells.iter().filter(|c| c.page == page_k) {
+            let local_cr = cell.rect.translate(lay.content_offset);
+            let cr = Rect::from_min_max(xform * local_cr.min, xform * local_cr.max);
+            if let Some(b) = cell.borders.top {
+                if b.width_pt > 0.0 {
+                    pp.line_segment(
+                        [cr.left_top(), cr.right_top()],
+                        Stroke::new((b.width_pt * pt * scale).max(0.5), layout::color(b.color).gamma_multiply(opacity)),
+                    );
+                }
+            }
+            if let Some(b) = cell.borders.bottom {
+                if b.width_pt > 0.0 {
+                    pp.line_segment(
+                        [cr.left_bottom(), cr.right_bottom()],
+                        Stroke::new((b.width_pt * pt * scale).max(0.5), layout::color(b.color).gamma_multiply(opacity)),
+                    );
+                }
+            }
+            if let Some(b) = cell.borders.left {
+                if b.width_pt > 0.0 {
+                    pp.line_segment(
+                        [cr.left_top(), cr.left_bottom()],
+                        Stroke::new((b.width_pt * pt * scale).max(0.5), layout::color(b.color).gamma_multiply(opacity)),
+                    );
+                }
+            }
+            if let Some(b) = cell.borders.right {
+                if b.width_pt > 0.0 {
+                    pp.line_segment(
+                        [cr.right_top(), cr.right_bottom()],
+                        Stroke::new((b.width_pt * pt * scale).max(0.5), layout::color(b.color).gamma_multiply(opacity)),
+                    );
+                }
+            }
+        }
+
+        // Lines on this page
+        for l in lay.lines.iter().filter(|l| l.page == page_k) {
+            let local_o = pos2(lay.content_offset.x + l.x, lay.content_offset.y + l.y);
+            let gh = l.galley.rect.height();
+            let pfmt = self.doc.paras[l.para].fmt;
+
+            if let Some(sh) = pfmt.shading {
+                let (bx0, bx1) = if pfmt.table_id > 0 {
+                    (0.0, lay.content_size.x)
+                } else {
+                    layout::para_block_x(&self.doc, lay, l.para)
+                };
+                let lr = Rect::from_min_size(
+                    pos2(lay.content_offset.x + bx0 - 6.0, local_o.y - 1.0),
+                    vec2(bx1 - bx0 + 12.0, l.height + 2.0),
+                );
+                let sr = Rect::from_min_max(xform * lr.min, xform * lr.max);
+                pp.rect_filled(sr, 4.0 * scale, layout::color(sh).gamma_multiply(opacity));
+            }
+            for (r, c) in layout::para_border_rects(&self.doc, lay, l) {
+                let lr = r.translate(vec2(lay.content_offset.x, local_o.y - l.y));
+                let sr = Rect::from_min_max(xform * lr.min, xform * lr.max);
+                pp.rect_filled(sr, 0.0, layout::color(c).gamma_multiply(opacity));
+            }
+            if pfmt.style == 7 {
+                let qr = Rect::from_min_size(pos2(local_o.x - 12.0, local_o.y), vec2(3.5, l.height));
+                pp.rect_filled(
+                    Rect::from_min_max(xform * qr.min, xform * qr.max),
+                    1.5 * scale,
+                    th.accent.gamma_multiply(opacity),
+                );
+            }
+            if matches!(pfmt.block_kind(), crate::doc::BlockKind::HorizontalRule) && l.first_in_para {
+                let y_mid = local_o.y + l.height * 0.5;
+                let hr_col = pfmt.hr_color.map_or(Color32::from_gray(185), layout::color).gamma_multiply(opacity);
+                let hr_w = if pfmt.hr_width_pt > 0.0 { (pfmt.hr_width_pt * pt).max(0.8) } else { 1.5 };
+                pp.line_segment(
+                    [
+                        xform * pos2(lay.content_offset.x, y_mid),
+                        xform * pos2(lay.content_offset.x + lay.content_size.x, y_mid),
+                    ],
+                    Stroke::new((hr_w * scale).max(0.5), hr_col),
+                );
+            }
+            if pfmt.image_id > 0
+                && self
+                    .doc
+                    .image(pfmt.image_id)
+                    .is_none_or(|im| im.anchor == crate::doc::ImageAnchor::Block)
+            {
+                continue;
+            }
+
+            // Highlight pills
+            {
+                let para = &self.doc.paras[l.para];
+                let mut k = l.start;
+                while k < l.end && k < para.styles.len() {
+                    let st = para.styles[k];
+                    if let Some(c1) = st.highlight {
+                        let c2 = st.highlight_to.unwrap_or(c1);
+                        let seg_start = k;
+                        k += 1;
+                        while k < l.end
+                            && k < para.styles.len()
+                            && para.styles[k].highlight == Some(c1)
+                            && para.styles[k].highlight_to.unwrap_or(c1) == c2
+                        {
+                            k += 1;
+                        }
+                        let seg_end = k;
+                        let rel_s = (seg_start - l.start).min(l.xs.len() - 1);
+                        let rel_e = (seg_end - l.start).min(l.xs.len() - 1);
+                        let x0 = local_o.x + l.xs[rel_s];
+                        let x1 = local_o.x + l.xs[rel_e];
+                        if x1 > x0 {
+                            let (y0, y1) = layout::highlight_pill_y(&l.galley, rel_s, rel_e, gh);
+                            let pad_x = (gh * 0.12).clamp(2.0, 5.0);
+                            let radius = ((y1 - y0) * 0.22).clamp(3.5, 7.0) * scale;
+                            let lr = Rect::from_min_max(pos2(x0 - pad_x, local_o.y + y0), pos2(x1 + pad_x, local_o.y + y1));
+                            let sr = Rect::from_min_max(xform * lr.min, xform * lr.max);
+                            layout::paint_gradient_pill(&pp, sr, c1, c2, radius);
+                        }
+                        continue;
+                    }
+                    k += 1;
+                }
+            }
+
+            // Scaled text galley
+            let mut ts = egui::epaint::TextShape::new(local_o, l.galley.clone(), Color32::BLACK).with_opacity_factor(opacity);
+            ts.transform(xform);
+            pp.add(egui::Shape::Text(ts));
+
+            for (r, rad, c) in layout::leader_marks(l) {
+                let lr = r.translate(local_o.to_vec2());
+                pp.rect_filled(
+                    Rect::from_min_max(xform * lr.min, xform * lr.max),
+                    rad * scale,
+                    layout::color(c).gamma_multiply(opacity),
+                );
+            }
+            if pfmt.list == ListKind::Checklist && l.first_in_para {
+                let box_s = (13.0 * opts.zoom).clamp(10.0, 22.0);
+                let bx = lay.content_offset.x + l.marker_x;
+                let by = local_o.y + (gh - box_s) * 0.5;
+                let lr = Rect::from_min_size(pos2(bx, by), vec2(box_s, box_s));
+                let br = Rect::from_min_max(xform * lr.min, xform * lr.max);
+                if pfmt.checked {
+                    pp.rect_filled(br, 3.0 * scale, th.accent.gamma_multiply(opacity));
+                } else {
+                    pp.rect_stroke(br, 3.0 * scale, Stroke::new((1.5 * scale).max(0.6), Color32::from_gray(115).gamma_multiply(opacity)), StrokeKind::Inside);
+                }
+            } else if let Some(m) = &l.marker {
+                let mut ms = egui::epaint::TextShape::new(
+                    pos2(lay.content_offset.x + l.marker_x, local_o.y),
+                    m.clone(),
+                    Color32::BLACK,
+                )
+                .with_opacity_factor(opacity);
+                ms.transform(xform);
+                pp.add(egui::Shape::Text(ms));
+            }
+        }
+
+        // Embedded images on this page
+        for li_img in lay.images.iter().filter(|im| im.page == page_k) {
+            let local_r = li_img.img_rect.translate(lay.content_offset);
+            let img_r = Rect::from_min_max(xform * local_r.min, xform * local_r.max);
+            let Some(doc_img) = self.doc.image(li_img.image_id) else { continue };
+            let b64_len = doc_img.png_b64.len();
+            let needs_load = self.image_textures.get(&li_img.image_id).is_none_or(|(len, _)| *len != b64_len);
+            if needs_load {
+                if let Some((w, h, rgba)) = doc_img.decode_rgba() {
+                    let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let handle = ui.ctx().load_texture(
+                        format!("doc-img-{}-{b64_len}", li_img.image_id),
+                        cimg,
+                        crisp_image_texture_options(),
+                    );
+                    self.image_textures.insert(li_img.image_id, (b64_len, handle));
+                }
+            }
+            if let Some((_, h)) = self.image_textures.get(&li_img.image_id) {
+                pp.image(
+                    h.id(),
+                    img_r,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::from_white_alpha((255.0 * opacity) as u8),
+                );
+            }
+            if !doc_img.caption.is_empty() && scale > 0.45 {
+                let cap_font = egui::FontId::new((10.0 * pt * scale).max(6.0), egui::FontFamily::Proportional);
+                pp.text(
+                    pos2(img_r.center().x, img_r.max.y + 4.0 * pt * scale),
+                    egui::Align2::CENTER_TOP,
+                    &doc_img.caption,
+                    cap_font,
+                    Color32::from_rgb(78, 86, 102).gamma_multiply(opacity),
+                );
+            }
+        }
+    }
+
+    /// Apple Time Machine / Cover Flow carousel for Exact PDF documents.
+    #[expect(clippy::too_many_arguments, reason = "PDF carousel shares prepared rasterization parameters from show_pdf_exact")]
+    fn show_pdf_carousel(
+        &mut self,
+        ui: &mut egui::Ui,
+        opts: &ViewOpts,
+        _is_edit: bool,
+        adding_box: bool,
+        annot_tool: crate::pdf_annot::PdfAnnotTool,
+        px_per_pt: f32,
+        raster_scale: f32,
+        scale_key: u32,
+    ) -> (egui::Response, Option<Rect>) {
+        let th = opts.theme;
+        let vp = ui.available_rect_before_wrap();
+        let (canvas, resp) = ui.allocate_exact_size(vp.size().max(vec2(200.0, 200.0)), Sense::click_and_drag());
+        self.canvas_x0 = canvas.min.x;
+        self.canvas_w = canvas.width();
+
+        let n_pages = self.pdf_view.as_ref().map_or(0, |pv| pv.page_dims_pt.len());
+        if n_pages == 0 {
+            return (resp, None);
+        }
+        if let Some(pg) = self.scroll_to_page.take() {
+            self.carousel_page = pg.min(n_pages - 1);
+            self.carousel_vscroll = 0.0;
+        }
+        self.advance_carousel_anim(ui, n_pages);
+        let active_page = self.carousel_page.min(n_pages - 1);
+        self.current_page = active_page;
+
+        let base_sz = self
+            .pdf_view
+            .as_ref()
+            .and_then(|pv| pv.page_dims_pt.get(active_page))
+            .map_or(vec2(612.0 * px_per_pt, 792.0 * px_per_pt), |&(w, h)| {
+                vec2(w * px_per_pt, h * px_per_pt)
+            });
+
+        let (slots, _max_side, max_vscroll) =
+            layout::compute_carousel_slots(canvas, base_sz, n_pages, self.carousel_anim, self.carousel_vscroll);
+        let center_rect = slots.iter().find(|s| s.page == active_page).map(|s| s.rect);
+
+        if let Some(next_pg) = self.handle_carousel_wheel(ui, canvas, center_rect, max_vscroll, n_pages) {
+            self.carousel_page = next_pg;
+            self.current_page = next_pg;
+            self.carousel_vscroll = 0.0;
+            ui.ctx().request_repaint();
+        }
+
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        let over_center = center_rect.is_some_and(|r| hover_pos.is_some_and(|hp| r.contains(hp)));
+        let hovered_side = if over_center {
+            None
+        } else {
+            hover_pos.and_then(|hp| {
+                slots
+                    .iter()
+                    .rev()
+                    .find(|s| s.page != active_page && s.rect.contains(hp))
+                    .map(|s| s.page)
+            })
+        };
+
+        if let Some(clicked_pg) = hovered_side {
+            if resp.clicked() || ui.input(|i| i.pointer.primary_pressed()) {
+                self.carousel_page = clicked_pg;
+                self.current_page = clicked_pg;
+                self.carousel_vscroll = 0.0;
+                ui.ctx().request_repaint();
+            }
+        }
+
+        let resp = if hovered_side.is_some() {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else if adding_box || annot_tool != crate::pdf_annot::PdfAnnotTool::None {
+            resp.on_hover_cursor(egui::CursorIcon::Crosshair)
+        } else {
+            resp
+        };
+
+        let painter = ui.painter_at(canvas);
+        let pdf_filter = opts.pdf_filter;
+        let paper_bg = match pdf_filter {
+            crate::pdf::PdfReadFilter::Original => Color32::WHITE,
+            crate::pdf::PdfReadFilter::WarmSepia => Color32::from_rgb(245, 236, 215),
+            crate::pdf::PdfReadFilter::NightPaper => Color32::from_rgb(22, 26, 33),
+        };
+
+        if let Some(pv) = self.pdf_view.as_mut() {
+            pv.textures.retain(|&(_, _, _, sk, flt), _| sk == scale_key && flt == pdf_filter);
+            for slot in &slots {
+                let is_hov = hovered_side == Some(slot.page);
+                let draw_rect = if is_hov {
+                    slot.rect.expand2(vec2(slot.rect.width() * 0.015, slot.rect.height() * 0.015))
+                } else {
+                    slot.rect
+                };
+                for (spread, alpha) in [(7.0, 10u8), (3.5, 18), (1.5, 28)] {
+                    let s_sp = spread * slot.scale.max(0.45);
+                    painter.rect_filled(
+                        draw_rect.translate(vec2(0.0, s_sp * 0.65)).expand(s_sp * 0.45),
+                        3.0,
+                        Color32::from_black_alpha((alpha as f32 * slot.opacity) as u8),
+                    );
+                }
+                painter.rect_filled(draw_rect, 2.0, paper_bg.gamma_multiply(slot.opacity));
+
+                let pref = pv.page_order.get(slot.page).cloned().unwrap_or(crate::pdf::PdfPageRef {
+                    source_idx: 0,
+                    page_idx: slot.page,
+                    rotation_deg: 0,
+                    width_pt: base_sz.x / px_per_pt,
+                    height_pt: base_sz.y / px_per_pt,
+                });
+                let src_bytes = if pref.source_idx == 0 {
+                    pv.bytes.clone()
+                } else {
+                    pv.extra_sources
+                        .get(pref.source_idx - 1)
+                        .cloned()
+                        .unwrap_or_else(|| pv.bytes.clone())
+                };
+                let tex_key = (pref.source_idx, pref.page_idx, pref.rotation_deg, scale_key, pdf_filter);
+                let tex = pv.textures.entry(tex_key).or_insert_with(|| {
+                    let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, raster_scale)
+                        .unwrap_or((1, 1, vec![255, 255, 255, 255]));
+                    let turns = ((pref.rotation_deg / 90) % 4) as u8;
+                    let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
+                    crate::pdf::apply_pdf_read_filter(&mut frgba, pdf_filter);
+                    let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
+                    ui.ctx().load_texture(
+                        format!(
+                            "pdf_exact_{}_{}_{}_{}_{}_{}",
+                            self.id,
+                            pref.source_idx,
+                            pref.page_idx,
+                            pref.rotation_deg,
+                            scale_key,
+                            pdf_filter.id()
+                        ),
+                        img,
+                        crisp_image_texture_options(),
+                    )
+                });
+                painter.image(
+                    tex.id(),
+                    draw_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::from_white_alpha((255.0 * slot.opacity) as u8),
+                );
+                if slot.page == active_page && slot.dist.abs() <= 0.04 {
+                    painter.rect_stroke(draw_rect, 2.0, Stroke::new(1.5, th.accent.gamma_multiply(0.45)), StrokeKind::Outside);
+                } else {
+                    Self::paint_carousel_depth_effects(&painter, draw_rect, slot.dist, slot.opacity, is_hov, slot.page + 1, th);
+                }
+            }
+        }
+
+        if let Some(jump) = self.paint_carousel_hud(ui, canvas, n_pages, th) {
+            self.carousel_page = jump;
+            self.current_page = jump;
+            self.carousel_vscroll = 0.0;
+            ui.ctx().request_repaint();
+        }
+        (resp, None)
+    }
+
+    /// Interactive Apple Time Machine / Cover Flow carousel view for reflowable documents:
+    /// active center page is fully editable while 2–4 receding pages fan out to the right
+    /// (and scroll smoothly to the left as you advance via mouse wheel or click).
+    fn show_carousel(
+        &mut self,
+        ui: &mut egui::Ui,
+        lay: &Rc<PageLayout>,
+        opts: &ViewOpts,
+        focus_id: egui::Id,
+        cmds: &mut Vec<Cmd>,
+    ) -> (egui::Response, Option<Rect>) {
+        let th = opts.theme;
+        let now = ui.input(|i| i.time);
+        let vp = ui.available_rect_before_wrap();
+        let (canvas, resp) = ui.allocate_exact_size(vp.size().max(vec2(240.0, 220.0)), Sense::click_and_drag());
+        self.canvas_x0 = canvas.min.x;
+        self.canvas_w = canvas.width();
+
+        let num_pages = lay.pages.max(1);
+        if let Some(pg) = self.scroll_to_page.take() {
+            self.carousel_page = pg.min(num_pages - 1);
+            self.carousel_vscroll = 0.0;
+        }
+        let caret = self.doc.clamp(self.caret);
+        let caret_line = lay.line_of(caret.p, caret.c);
+        if self.scroll_to_caret {
+            if let Some(l) = lay.lines.get(caret_line) {
+                if l.page != self.carousel_page {
+                    self.carousel_page = l.page;
+                    self.carousel_vscroll = 0.0;
+                }
+            }
+        }
+        self.advance_carousel_anim(ui, num_pages);
+        let active_page = self.carousel_page.min(num_pages - 1);
+        self.current_page = active_page;
+
+        let (slots, _max_side, max_vscroll) =
+            layout::compute_carousel_slots(canvas, lay.page_size, num_pages, self.carousel_anim, self.carousel_vscroll);
+        self.carousel_vscroll = self.carousel_vscroll.clamp(0.0, max_vscroll);
+
+        let center_slot = slots.iter().find(|s| s.page == active_page).copied();
+        let center_rect = center_slot.map_or_else(
+            || Rect::from_center_size(canvas.center(), lay.page_size),
+            |s| s.rect,
+        );
+        let is_settled = center_slot.is_none_or(|s| s.dist.abs() <= 0.015);
+
+        // Keep vertical scroll following the caret when zoomed taller than the viewport
+        if self.scroll_to_caret {
+            if max_vscroll > 0.0 {
+                if let Some(l) = lay.lines.get(caret_line).filter(|l| l.page == active_page) {
+                    let stage_top = canvas.min.y + 14.0;
+                    let stage_h = (canvas.height() - 68.0).max(120.0);
+                    let caret_y_in_page = lay.content_offset.y + l.y;
+                    if caret_y_in_page < self.carousel_vscroll + 28.0 {
+                        self.carousel_vscroll = (caret_y_in_page - 28.0).clamp(0.0, max_vscroll);
+                    } else if caret_y_in_page + l.height > self.carousel_vscroll + stage_h - 28.0 {
+                        self.carousel_vscroll = (caret_y_in_page + l.height - stage_h + 28.0).clamp(0.0, max_vscroll);
+                    }
+                    let _ = stage_top;
+                }
+            }
+            self.scroll_to_caret = false;
+        }
+
+        // Scroll wheel switches pages smoothly
+        if let Some(next_pg) = self.handle_carousel_wheel(ui, canvas, Some(center_rect), max_vscroll, num_pages) {
+            self.select_carousel_page(next_pg, lay, ui, focus_id);
+        }
+
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        let over_center = hover_pos.is_some_and(|hp| center_rect.contains(hp));
+        let hovered_side = if over_center {
+            None
+        } else {
+            hover_pos.and_then(|hp| {
+                slots
+                    .iter()
+                    .rev()
+                    .find(|s| s.page != active_page && s.rect.contains(hp))
+                    .map(|s| s.page)
+            })
+        };
+
+        // Pre-compute interactive elements on the active center page
+        let mut checkbox_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut image_rects: Vec<(usize, u64, Rect, Rect)> = Vec::new();
+        let mut cell_screen_rects: Vec<(u32, u16, u16, Rect)> = Vec::new();
+        if is_settled {
+            let content_origin = center_rect.min + lay.content_offset;
+            for l in lay.lines.iter().filter(|l| l.page == active_page) {
+                if l.first_in_para && self.doc.paras[l.para].fmt.list == ListKind::Checklist {
+                    let gh = l.galley.rect.height();
+                    let box_s = (13.0 * opts.zoom).clamp(10.0, 22.0);
+                    let bx = content_origin.x + l.marker_x;
+                    let by = content_origin.y + l.y + (gh - box_s) * 0.5;
+                    checkbox_rects.push((l.para, Rect::from_min_size(pos2(bx, by), vec2(box_s, box_s)).expand(3.0)));
+                }
+            }
+            for li_img in lay.images.iter().filter(|im| im.page == active_page) {
+                let img_r = li_img.img_rect.translate(content_origin.to_vec2());
+                let full_r = li_img.full_rect.translate(content_origin.to_vec2());
+                image_rects.push((li_img.para, li_img.image_id, img_r, full_r));
+            }
+            for c in lay.cells.iter().filter(|c| c.page == active_page) {
+                cell_screen_rects.push((c.table_id, c.row, c.col, c.rect.translate(content_origin.to_vec2())));
+            }
+        }
+        self.selected_image_rect = self.selected_image.and_then(|sel_id| {
+            image_rects
+                .iter()
+                .find(|(_, id, _, _)| *id == sel_id)
+                .map(|&(pi, id, _, full_r)| (id, pi, full_r))
+        });
+
+        let caret_fmt = self.doc.paras[caret.p].fmt;
+        self.active_table_cell_rect = if caret_fmt.table_id > 0 && is_settled {
+            let tid = caret_fmt.table_id;
+            let crow = caret_fmt.table_row;
+            let ccol = caret_fmt.table_col;
+            cell_screen_rects
+                .iter()
+                .find(|&&(t, r, c, _)| t == tid && r == crow && c == ccol)
+                .map(|&(_, _, _, cell_r)| {
+                    let mut tbl_r = cell_r;
+                    for &(t, _, _, cr) in &cell_screen_rects {
+                        if t == tid {
+                            tbl_r = tbl_r.union(cr);
+                        }
+                    }
+                    (tid, crow, ccol, cell_r, tbl_r)
+                })
+        } else {
+            None
+        };
+
+        let mut hover_handle: Option<(u64, u8, Pos2)> = None;
+        if is_settled && opts.mode != DocMode::Viewing {
+            if let Some(hp) = hover_pos {
+                for &(_, img_id, img_r, _) in &image_rects {
+                    if self.selected_image == Some(img_id) || img_r.expand(10.0).contains(hp) {
+                        for (hi, hpt) in image_handle_points(img_r).into_iter().enumerate() {
+                            if Rect::from_center_size(hpt, vec2(12.0, 12.0)).contains(hp) {
+                                hover_handle = Some((img_id, hi as u8, hp));
+                                break;
+                            }
+                        }
+                    }
+                    if hover_handle.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Image resize dragging on center page
+        if self.drag.is_idle()
+            && is_settled
+            && opts.mode != DocMode::Viewing
+            && (ui.input(|i| i.pointer.primary_pressed()) || resp.drag_started())
+        {
+            if let Some((img_id, hi, start_pt)) = hover_handle {
+                if let Some(img) = self.doc.image(img_id) {
+                    let (w0, h0) = (img.width_in, img.height_in);
+                    self.checkpoint(EditKind::Other, now);
+                    self.selected_image = Some(img_id);
+                    self.drag = CanvasDrag::ResizingImage {
+                        id: img_id,
+                        handle: hi,
+                        start_pos: start_pt,
+                        w0_in: w0,
+                        h0_in: h0,
+                    };
+                }
+            }
+        }
+        if let CanvasDrag::ResizingImage {
+            id: img_id,
+            handle: hi,
+            start_pos: start_pt,
+            w0_in: w0,
+            h0_in: h0,
+        } = self.drag
+        {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(cur_pt) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) {
+                    let dx_in = (cur_pt.x - start_pt.x) / lay.ppi.max(1.0);
+                    let dy_in = (cur_pt.y - start_pt.y) / lay.ppi.max(1.0);
+                    let max_w_in = (self.doc.page.width - self.doc.page.margin_left - self.doc.page.margin_right).max(1.0);
+                    let aspect = (w0 / h0.max(0.05)).max(0.05);
+                    let (new_w, new_h) = match hi {
+                        0 | 3 => {
+                            let nw = (w0 - dx_in).clamp(0.5, max_w_in);
+                            (nw, (nw / aspect).clamp(0.4, 20.0))
+                        }
+                        1 | 2 => {
+                            let nw = (w0 + dx_in).clamp(0.5, max_w_in);
+                            (nw, (nw / aspect).clamp(0.4, 20.0))
+                        }
+                        4 => (w0, (h0 - dy_in).clamp(0.4, 20.0)),
+                        5 => (w0, (h0 + dy_in).clamp(0.4, 20.0)),
+                        6 => ((w0 - dx_in).clamp(0.5, max_w_in), h0),
+                        _ => ((w0 + dx_in).clamp(0.5, max_w_in), h0),
+                    };
+                    if let Some(img) = self.doc.image_mut(img_id) {
+                        if (img.width_in - new_w).abs() > 0.005 || (img.height_in - new_h).abs() > 0.005 {
+                            img.width_in = new_w;
+                            img.height_in = new_h;
+                            self.rev += 1;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            } else {
+                self.drag = CanvasDrag::Idle;
+            }
+        }
+
+        // Click on a receding side page brings it smoothly to the center for editing!
+        let mut switched_side_page = false;
+        if let Some(clicked_pg) = hovered_side {
+            if self.drag.is_idle() && (resp.clicked() || ui.input(|i| i.pointer.primary_pressed())) {
+                self.select_carousel_page(clicked_pg, lay, ui, focus_id);
+                switched_side_page = true;
+            }
+        }
+
+        let over_checkbox = hover_pos.is_some_and(|hp| checkbox_rects.iter().any(|(_, r)| r.contains(hp)));
+        let cursor_icon = if hovered_side.is_some() {
+            egui::CursorIcon::PointingHand
+        } else if let CanvasDrag::ResizingImage { handle, .. } = self.drag {
+            handle_cursor(handle)
+        } else if let Some((_, hi, _)) = hover_handle {
+            handle_cursor(hi)
+        } else if over_checkbox {
+            egui::CursorIcon::PointingHand
+        } else if over_center {
+            egui::CursorIcon::Text
+        } else {
+            egui::CursorIcon::Default
+        };
+        let resp = resp.on_hover_cursor(cursor_icon);
+        self.is_dragging_selection =
+            resp.dragged() && over_center && matches!(self.drag, CanvasDrag::Idle | CanvasDrag::SelectingCells { .. });
+
+        // Interactive clicks / selection / editing on the active center page
+        if !switched_side_page && is_settled {
+            if resp.clicked() || resp.drag_started() || resp.double_clicked() || resp.triple_clicked() {
+                ui.memory_mut(|m| m.request_focus(focus_id));
+            }
+            let mut handled = false;
+            if resp.clicked() && opts.mode != DocMode::Viewing && !self.drag.is_resizing_image() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    if let Some((pi, _)) = checkbox_rects.iter().find(|(_, r)| r.contains(pp)) {
+                        self.checkpoint(EditKind::Other, now);
+                        self.doc.paras[*pi].fmt.checked = !self.doc.paras[*pi].fmt.checked;
+                        self.changed();
+                        self.scroll_to_caret = false;
+                        handled = true;
+                    }
+                }
+            }
+            if !handled && !self.drag.is_resizing_image() && hover_handle.is_none() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    if let Some(&(pi, img_id, _, _)) = image_rects.iter().find(|(_, _, _, fr)| fr.expand(4.0).contains(pp)) {
+                        if resp.clicked() || resp.double_clicked() || ui.input(|i| i.pointer.primary_pressed()) {
+                            self.selected_image = Some(img_id);
+                            self.caret = Pos::new(pi, 0);
+                            self.anchor = self.caret;
+                            self.scroll_to_caret = false;
+                            if resp.double_clicked() {
+                                cmds.push(Cmd::ImageProps(img_id));
+                            }
+                            handled = true;
+                        }
+                    } else if ui.input(|i| i.pointer.primary_pressed()) || resp.clicked() {
+                        self.selected_image = None;
+                    }
+                }
+            }
+            if !handled && opts.mode != DocMode::Viewing && resp.double_clicked() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    if center_rect.contains(pp) {
+                        let content_top = center_rect.min.y + lay.content_offset.y;
+                        let content_bot = content_top + lay.content_size.y;
+                        if pp.y < content_top - 4.0 || pp.y > content_bot + 4.0 {
+                            cmds.push(Cmd::PageSetup);
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if !handled && matches!(self.drag, CanvasDrag::Idle | CanvasDrag::SelectingCells { .. }) {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    if center_rect.contains(pp) || resp.dragged() {
+                        ui.memory_mut(|m| m.request_focus(focus_id));
+                        self.last_edit_time = now;
+                        let pos = self.hit_on_page(lay, active_page, center_rect, pp);
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        if resp.triple_clicked() {
+                            self.anchor = Pos::new(pos.p, 0);
+                            self.caret = Pos::new(pos.p, self.doc.paras[pos.p].len());
+                            self.selected_cells.clear();
+                        } else if resp.double_clicked() {
+                            let (a, b) = self.doc.word_at(pos);
+                            self.anchor = a;
+                            self.caret = b;
+                            self.selected_cells.clear();
+                        } else if ui.input(|i| i.pointer.primary_pressed()) {
+                            self.set_caret(pos, shift);
+                        } else if resp.dragged() {
+                            self.selected_cells.clear();
+                            self.caret = pos;
+                            self.pending = None;
+                        }
+                        self.desired_x = None;
+                        self.scroll_to_caret = false;
+                    }
+                }
+            }
+            if resp.secondary_clicked() {
+                if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+                    if center_rect.contains(pp) {
+                        let pos = self.hit_on_page(lay, active_page, center_rect, pp);
+                        let (a, b) = self.selection();
+                        if !(self.has_selection() && a <= pos && pos <= b) {
+                            self.set_caret(pos, false);
+                            self.scroll_to_caret = false;
+                        }
+                        self.ctx_pos = Some(pos);
+                        ui.memory_mut(|m| m.request_focus(focus_id));
+                    }
+                }
+            }
+            self.context_menu(&resp, opts, cmds, now);
+        }
+
+        // Paint all visible carousel pages back-to-front (Painter's Algorithm!)
+        let stage_clip = Rect::from_min_max(canvas.min, pos2(canvas.max.x, (canvas.max.y - 38.0).max(canvas.min.y + 80.0)));
+        let painter = ui.painter_at(stage_clip);
+        let mut caret_rect: Option<Rect> = None;
+
+        for slot in &slots {
+            if slot.page == active_page && is_settled {
+                // Render the settled center page with full 1:1 editing fidelity!
+                let r = center_rect;
+                let page_bg = layout::color(self.doc.page.background);
+                let page_bg = if th.dark && self.doc.page.background == [255, 255, 255] {
+                    Color32::from_rgb(250, 250, 248)
+                } else {
+                    page_bg
+                };
+                for (spread, alpha) in [(10.0, 12u8), (5.0, 20), (2.0, 32)] {
+                    painter.rect_filled(
+                        r.translate(vec2(0.0, spread * 0.65)).expand(spread * 0.5),
+                        3.5,
+                        Color32::from_black_alpha(alpha),
+                    );
+                }
+                painter.rect_filled(r, 2.0, page_bg);
+                painter.rect_stroke(r, 2.0, Stroke::new(1.5, th.accent.gamma_multiply(0.45)), StrokeKind::Outside);
+                let content = Rect::from_min_size(r.min + lay.content_offset, lay.content_size);
+                if opts.margin_guides {
+                    let g = Stroke::new(1.0, th.guide);
+                    painter.line_segment([pos2(content.min.x, r.min.y + 12.0), pos2(content.min.x, r.max.y - 12.0)], g);
+                    painter.line_segment([pos2(content.max.x, r.min.y + 12.0), pos2(content.max.x, r.max.y - 12.0)], g);
+                    painter.line_segment([pos2(r.min.x + 12.0, content.min.y), pos2(r.max.x - 12.0, content.min.y)], Stroke::new(1.0, th.guide.gamma_multiply(0.6)));
+                    painter.line_segment([pos2(r.min.x + 12.0, content.max.y), pos2(r.max.x - 12.0, content.max.y)], Stroke::new(1.0, th.guide.gamma_multiply(0.6)));
+                }
+                let ppp = ui.ctx().pixels_per_point();
+                let pt = lay.ppi / 72.0;
+                if opts.header_footer {
+                    if let Some(hdr_txt) = self.doc.resolved_header_text(active_page, lay.pages) {
+                        let gal = ui.ctx().fonts_mut(|f| layout::hf_galley(f, opts.book, &self.doc, false, &hdr_txt, lay.ppi));
+                        let gw = gal.rect.width();
+                        let gh = gal.rect.height();
+                        let hx = match self.doc.header_align {
+                            Align::Left | Align::Justify => content.min.x,
+                            Align::Center => content.center().x - gw * 0.5,
+                            Align::Right => (content.max.x - gw).max(content.min.x),
+                        };
+                        let hy = r.min.y + layout::hf_y(&self.doc, lay, false, gh);
+                        painter.galley(snap_pos(pos2(hx, hy), ppp), gal, Color32::BLACK);
+                    }
+                    if let Some(foot) = self.doc.resolved_footer_text(active_page, lay.pages) {
+                        let gal = ui.ctx().fonts_mut(|f| layout::hf_galley(f, opts.book, &self.doc, true, &foot, lay.ppi));
+                        let gw = gal.rect.width();
+                        let gh = gal.rect.height();
+                        let fx = match self.doc.footer_align {
+                            Align::Left | Align::Justify => content.min.x,
+                            Align::Center => content.center().x - gw * 0.5,
+                            Align::Right => (content.max.x - gw).max(content.min.x),
+                        };
+                        let fy = r.min.y + layout::hf_y(&self.doc, lay, true, gh);
+                        painter.galley(snap_pos(pos2(fx, fy), ppp), gal, Color32::BLACK);
+                    }
+                }
+
+                // Table cells
+                for cell in lay.cells.iter().filter(|c| c.page == active_page) {
+                    let cr = cell.rect.translate(content.min.to_vec2());
+                    if let Some(rgb) = cell.shading {
+                        painter.rect_filled(cr, 0.0, layout::color(rgb));
+                    }
+                    if self.selected_cells.contains(&(cell.table_id, cell.row, cell.col)) {
+                        painter.rect_filled(cr, 0.0, th.accent.gamma_multiply(0.18));
+                        painter.rect_stroke(cr, 0.0, Stroke::new(1.5, th.accent), StrokeKind::Inside);
+                    }
+                }
+                for cell in lay.cells.iter().filter(|c| c.page == active_page) {
+                    let cr = cell.rect.translate(content.min.to_vec2());
+                    if let Some(b) = cell.borders.top {
+                        if b.width_pt > 0.0 {
+                            painter.line_segment([cr.left_top(), cr.right_top()], Stroke::new((b.width_pt * pt).max(1.0), layout::color(b.color)));
+                        }
+                    }
+                    if let Some(b) = cell.borders.bottom {
+                        if b.width_pt > 0.0 {
+                            painter.line_segment([cr.left_bottom(), cr.right_bottom()], Stroke::new((b.width_pt * pt).max(1.0), layout::color(b.color)));
+                        }
+                    }
+                    if let Some(b) = cell.borders.left {
+                        if b.width_pt > 0.0 {
+                            painter.line_segment([cr.left_top(), cr.left_bottom()], Stroke::new((b.width_pt * pt).max(1.0), layout::color(b.color)));
+                        }
+                    }
+                    if let Some(b) = cell.borders.right {
+                        if b.width_pt > 0.0 {
+                            painter.line_segment([cr.right_top(), cr.right_bottom()], Stroke::new((b.width_pt * pt).max(1.0), layout::color(b.color)));
+                        }
+                    }
+                }
+
+                // Lines, selection, highlights, spellcheck, caret
+                let (sa, sb) = self.selection();
+                let has_sel = self.has_selection();
+                let sel_col = th.selection;
+                let mut spell_cache: std::collections::HashMap<usize, Vec<(usize, usize)>> = Default::default();
+                let caret_now = self.doc.clamp(self.caret);
+                let caret_li = lay.line_of(caret_now.p, caret_now.c);
+
+                for (li, l) in lay.lines.iter().enumerate() {
+                    if l.page != active_page {
+                        continue;
+                    }
+                    let o = content.min + vec2(l.x, l.y);
+                    let gh = l.galley.rect.height();
+                    if li == caret_li {
+                        let idx = (caret_now.c - l.start).min(l.xs.len() - 1);
+                        let x = o.x + l.xs[idx];
+                        let w = if opts.block_cursor {
+                            let default_w = (gh * 0.55).max(8.0);
+                            if idx + 1 < l.xs.len() {
+                                let cw = l.xs[idx + 1] - l.xs[idx];
+                                if cw > 2.0 { cw.clamp((gh * 0.45).max(6.0), (gh * 0.85).max(10.0)) } else { default_w }
+                            } else {
+                                default_w
+                            }
+                        } else {
+                            1.6
+                        };
+                        caret_rect = Some(Rect::from_min_size(pos2(x, o.y), vec2(w, gh)));
+                    }
+                    let pfmt = self.doc.paras[l.para].fmt;
+                    let content_x = content.min.x;
+
+                    if let Some(sh) = pfmt.shading {
+                        let (bx0, bx1) = if pfmt.table_id > 0 {
+                            (0.0, lay.content_size.x)
+                        } else {
+                            layout::para_block_x(&self.doc, lay, l.para)
+                        };
+                        let sh_rect = Rect::from_min_size(pos2(content_x + bx0 - 6.0, o.y - 1.0), vec2(bx1 - bx0 + 12.0, l.height + 2.0));
+                        painter.rect_filled(sh_rect, 4.0, layout::color(sh));
+                    }
+                    for (br, c) in layout::para_border_rects(&self.doc, lay, l) {
+                        painter.rect_filled(br.translate(vec2(content_x, o.y - l.y)), 0.0, layout::color(c));
+                    }
+                    if pfmt.style == 7 {
+                        painter.rect_filled(Rect::from_min_size(pos2(o.x - 12.0, o.y), vec2(3.5, l.height)), 1.5, th.accent);
+                    }
+                    if matches!(pfmt.block_kind(), crate::doc::BlockKind::HorizontalRule) && l.first_in_para {
+                        let y_mid = o.y + l.height * 0.5;
+                        let hr_col = pfmt.hr_color.map_or(Color32::from_gray(185), layout::color);
+                        let hr_w = if pfmt.hr_width_pt > 0.0 { (pfmt.hr_width_pt * pt).max(0.8) } else { 1.5 };
+                        painter.line_segment([pos2(content_x, y_mid), pos2(content_x + lay.content_size.x, y_mid)], Stroke::new(hr_w, hr_col));
+                    }
+                    if pfmt.image_id > 0
+                        && self
+                            .doc
+                            .image(pfmt.image_id)
+                            .is_none_or(|im| im.anchor == crate::doc::ImageAnchor::Block)
+                    {
+                        continue;
+                    }
+
+                    // Comment highlights
+                    for cm in &self.doc.comments {
+                        if !cm.resolved && cm.para == l.para && cm.start < l.end.max(l.start + 1) && cm.end >= l.start {
+                            let s = cm.start.max(l.start) - l.start;
+                            let e = cm.end.min(l.end) - l.start;
+                            let x0 = o.x + l.xs[s];
+                            let x1 = (o.x + l.xs[e]).max(x0 + 6.0);
+                            let col = if cm.is_suggestion {
+                                Color32::from_rgba_unmultiplied(134, 239, 172, 95)
+                            } else {
+                                Color32::from_rgba_unmultiplied(253, 224, 71, 95)
+                            };
+                            painter.rect_filled(Rect::from_min_max(pos2(x0, o.y), pos2(x1, o.y + gh)), 2.0, col);
+                        }
+                    }
+
+                    // Solid & gradient highlight pills
+                    {
+                        let para = &self.doc.paras[l.para];
+                        let mut k = l.start;
+                        while k < l.end && k < para.styles.len() {
+                            let st = para.styles[k];
+                            if let Some(c1) = st.highlight {
+                                let c2 = st.highlight_to.unwrap_or(c1);
+                                let seg_start = k;
+                                k += 1;
+                                while k < l.end
+                                    && k < para.styles.len()
+                                    && para.styles[k].highlight == Some(c1)
+                                    && para.styles[k].highlight_to.unwrap_or(c1) == c2
+                                {
+                                    k += 1;
+                                }
+                                let seg_end = k;
+                                let rel_s = (seg_start - l.start).min(l.xs.len() - 1);
+                                let rel_e = (seg_end - l.start).min(l.xs.len() - 1);
+                                let x0 = o.x + l.xs[rel_s];
+                                let x1 = o.x + l.xs[rel_e];
+                                if x1 > x0 {
+                                    let (y0, y1) = layout::highlight_pill_y(&l.galley, rel_s, rel_e, gh);
+                                    let pad_x = (gh * 0.12).clamp(2.0, 5.0);
+                                    let radius = ((y1 - y0) * 0.22).clamp(3.5, 7.0);
+                                    let hl_rect = Rect::from_min_max(pos2(x0 - pad_x, o.y + y0), pos2(x1 + pad_x, o.y + y1));
+                                    layout::paint_gradient_pill(&painter, hl_rect, c1, c2, radius);
+                                }
+                                continue;
+                            }
+                            k += 1;
+                        }
+                    }
+
+                    // Find matches
+                    for (ma, mb) in opts.matches {
+                        if ma.p == l.para && ma.c < l.end.max(l.start + 1) && mb.c > l.start {
+                            let s = ma.c.max(l.start) - l.start;
+                            let e = mb.c.min(l.end) - l.start;
+                            painter.rect_filled(Rect::from_min_max(pos2(o.x + l.xs[s], o.y), pos2(o.x + l.xs[e], o.y + gh)), 2.0, th.find_highlight);
+                        }
+                    }
+                    // Selection highlight
+                    if has_sel && l.para >= sa.p && l.para <= sb.p {
+                        let lp = l.para;
+                        let s_raw = if lp == sa.p { sa.c } else { 0 };
+                        let e_raw = if lp == sb.p { sb.c } else { usize::MAX };
+                        let s = s_raw.max(l.start);
+                        let e = e_raw.min(l.end);
+                        let continues = e_raw > l.end && l.last_in_para;
+                        if s <= l.end && (s < e || continues) {
+                            let x0 = o.x + l.xs[s - l.start];
+                            let x1 = o.x + l.xs[e.max(s) - l.start] + if continues { 5.0 } else { 0.0 };
+                            if x1 > x0 {
+                                painter.rect_filled(Rect::from_min_max(pos2(x0, o.y), pos2(x1, o.y + gh)), 0.0, sel_col);
+                            }
+                        }
+                    }
+
+                    painter.galley(snap_pos(o, ppp), l.galley.clone(), Color32::BLACK);
+                    for (lr, rad, c) in layout::leader_marks(l) {
+                        painter.rect_filled(lr.translate(o.to_vec2()), rad, layout::color(c));
+                    }
+                    if let Some(sp) = opts.speller {
+                        let errs = spell_cache.entry(l.para).or_insert_with(|| self.spell_errors(sp, l.para));
+                        for &(a, b) in errs.iter() {
+                            if a < l.end && b > l.start {
+                                let s = a.max(l.start) - l.start;
+                                let e = b.min(l.end) - l.start;
+                                squiggle(&painter, o.x + l.xs[s], o.x + l.xs[e], o.y + gh - 1.5);
+                            }
+                        }
+                    }
+                    if pfmt.list == ListKind::Checklist && l.first_in_para {
+                        let box_s = (13.0 * opts.zoom).clamp(10.0, 22.0);
+                        let bx = content_x + l.marker_x;
+                        let by = o.y + (gh - box_s) * 0.5;
+                        let br = Rect::from_min_size(pos2(bx, by), vec2(box_s, box_s));
+                        if pfmt.checked {
+                            painter.rect_filled(br, 3.0, th.accent);
+                            let p1 = pos2(br.min.x + box_s * 0.22, br.min.y + box_s * 0.52);
+                            let p2 = pos2(br.min.x + box_s * 0.44, br.min.y + box_s * 0.74);
+                            let p3 = pos2(br.min.x + box_s * 0.78, br.min.y + box_s * 0.28);
+                            painter.add(egui::Shape::line(vec![p1, p2, p3], Stroke::new(1.8, Color32::WHITE)));
+                        } else {
+                            painter.rect_stroke(br, 3.0, Stroke::new(1.5, Color32::from_gray(115)), StrokeKind::Inside);
+                        }
+                    } else if let Some(m) = &l.marker {
+                        painter.galley(snap_pos(pos2(content_x + l.marker_x, o.y), ppp), m.clone(), Color32::BLACK);
+                    }
+                    if opts.show_marks && l.last_in_para {
+                        let x = o.x + l.xs.last().copied().unwrap_or(0.0) + 2.0;
+                        painter.text(pos2(x, o.y + gh * 0.5), egui::Align2::LEFT_CENTER, "¶", egui::FontId::proportional((gh * 0.6).max(6.0)), th.accent.gamma_multiply(0.7));
+                    }
+                    if opts.focus_mode && l.para != self.caret.p {
+                        let bg = self.doc.page.background;
+                        let veil = Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], 150);
+                        let lw = l.xs.last().copied().unwrap_or(lay.content_size.x).max(lay.content_size.x);
+                        painter.rect_filled(Rect::from_min_size(pos2(content_x - 24.0, o.y - 1.0), vec2(lw + 48.0, gh + 2.0)), 0.0, veil);
+                    }
+                }
+
+                // Images on the active center page
+                for li_img in lay.images.iter().filter(|im| im.page == active_page) {
+                    let img_r_raw = li_img.img_rect.translate(content.min.to_vec2());
+                    let full_r = li_img.full_rect.translate(content.min.to_vec2());
+                    let img_r = Rect::from_min_size(snap_pos(img_r_raw.min, ppp), img_r_raw.size());
+                    let Some(doc_img) = self.doc.image(li_img.image_id) else { continue };
+                    let b64_len = doc_img.png_b64.len();
+                    let needs_load = self.image_textures.get(&li_img.image_id).is_none_or(|(len, _)| *len != b64_len);
+                    if needs_load {
+                        if let Some((w, h, rgba)) = doc_img.decode_rgba() {
+                            let cimg = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                            let handle = ui.ctx().load_texture(
+                                format!("doc-img-{}-{b64_len}", li_img.image_id),
+                                cimg,
+                                crisp_image_texture_options(),
+                            );
+                            self.image_textures.insert(li_img.image_id, (b64_len, handle));
+                        }
+                    }
+                    if let Some((_, h)) = self.image_textures.get(&li_img.image_id) {
+                        painter.image(h.id(), img_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    let is_sel = self.selected_image == Some(li_img.image_id);
+                    let is_hov = hover_pos.is_some_and(|hp| full_r.expand(4.0).contains(hp));
+                    if !doc_img.caption.is_empty() {
+                        let cap_font = egui::FontId::new((10.0 * pt).max(8.5), egui::FontFamily::Proportional);
+                        painter.text(pos2(img_r.center().x, img_r.max.y + 5.0 * pt), egui::Align2::CENTER_TOP, &doc_img.caption, cap_font, Color32::from_rgb(78, 86, 102));
+                    }
+                    if is_sel || is_hov || self.drag.resizing_image_id() == Some(li_img.image_id) {
+                        painter.rect_stroke(img_r, 2.0, Stroke::new(if is_sel { 2.0 } else { 1.2 }, th.accent), StrokeKind::Outside);
+                        for (hi, hpt) in image_handle_points(img_r).into_iter().enumerate() {
+                            let hr = Rect::from_center_size(hpt, vec2(8.5, 8.5));
+                            let active_h = self.drag.resizing_image_handle() == Some((li_img.image_id, hi as u8))
+                                || hover_handle.is_some_and(|(id, idx, _)| id == li_img.image_id && idx == hi as u8);
+                            painter.rect_filled(hr, 2.0, if active_h { th.accent } else { Color32::WHITE });
+                            painter.rect_stroke(hr, 2.0, Stroke::new(1.5, th.accent), StrokeKind::Inside);
+                        }
+                    }
+                }
+
+                // Blinking caret
+                let focused = ui.memory(|m| m.has_focus(focus_id) || m.focused().is_none());
+                if let Some(cr) = caret_rect {
+                    if focused && opts.mode != DocMode::Viewing && self.selected_image.is_none() {
+                        let t = ui.input(|i| i.time);
+                        let since = (t - self.last_edit_time.min(t)).max(0.0);
+                        let on_duration = 0.53_f32;
+                        let total_duration = 1.06_f32;
+                        let time_in_cycle = (since % (total_duration as f64)) as f32;
+                        let wake_in = if time_in_cycle < on_duration {
+                            if opts.block_cursor {
+                                let left_col = Color32::from_rgba_unmultiplied(105, 112, 122, 175);
+                                let right_col = Color32::from_rgba_unmultiplied(220, 224, 230, 55);
+                                let mut mesh = egui::Mesh::default();
+                                let uv = egui::epaint::WHITE_UV;
+                                mesh.vertices.push(egui::epaint::Vertex { pos: cr.left_top(), uv, color: left_col });
+                                mesh.vertices.push(egui::epaint::Vertex { pos: cr.right_top(), uv, color: right_col });
+                                mesh.vertices.push(egui::epaint::Vertex { pos: cr.right_bottom(), uv, color: right_col });
+                                mesh.vertices.push(egui::epaint::Vertex { pos: cr.left_bottom(), uv, color: left_col });
+                                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                                painter.add(egui::Shape::mesh(mesh));
+                                painter.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_gray(128)), StrokeKind::Inside);
+                            } else {
+                                let caret_col = if opts.mode == DocMode::Suggesting { Color32::from_rgb(22, 163, 74) } else { th.caret };
+                                painter.rect_filled(Rect::from_min_size(cr.min, vec2(1.6, cr.height())), 0.0, caret_col);
+                            }
+                            on_duration - time_in_cycle
+                        } else {
+                            total_duration - time_in_cycle
+                        };
+                        ui.ctx().request_repaint_after_secs(wake_in + 0.005);
+                    }
+                }
+            } else {
+                // Receding side page (or smoothly animating page): scaled full-fidelity preview!
+                let is_hov = hovered_side == Some(slot.page);
+                let draw_scale = if is_hov { slot.scale * 1.025 } else { slot.scale };
+                let draw_rect = if is_hov {
+                    Rect::from_center_size(slot.rect.center(), lay.page_size * draw_scale)
+                } else {
+                    slot.rect
+                };
+                self.paint_scaled_page_preview(ui, &painter, lay, slot.page, draw_rect, draw_scale, slot.opacity, opts);
+                Self::paint_carousel_depth_effects(&painter, draw_rect, slot.dist, slot.opacity, is_hov, slot.page + 1, th);
+            }
+        }
+
+        // Bottom floating Carousel Navigation HUD
+        if let Some(jump) = self.paint_carousel_hud(ui, canvas, num_pages, th) {
+            self.select_carousel_page(jump, lay, ui, focus_id);
+        }
+
+        (resp, caret_rect)
+    }
+
     /// Draws the pages and handles mouse input. Returns the caret's screen rect.
     pub fn show(&mut self, ui: &mut egui::Ui, opts: &ViewOpts, focus_id: egui::Id, cmds: &mut Vec<Cmd>) -> (egui::Response, Option<Rect>) {
         if self.pdf_view.as_ref().is_some_and(|pv| pv.is_exact()) {
@@ -3245,6 +4818,9 @@ impl Tab {
             });
         }
         let lay = self.layout(ui.ctx(), opts);
+        if opts.carousel && !lay.draft {
+            return self.show_carousel(ui, &lay, opts, focus_id, cmds);
+        }
         let avail_w = ui.available_width();
         let size = lay.canvas_size(avail_w);
         let (canvas, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -4334,7 +5910,15 @@ impl Tab {
                 painter.rect_filled(Rect::from_min_size(pos2(content_x - 24.0, o.y - 1.0), vec2(lw + 48.0, gh + 2.0)), 0.0, veil);
             }
         }
-        if let Some(vp) = visible_page {
+        if let (Some(cr), Some(l)) = (caret_rect, lay.lines.get(caret_line)) {
+            if cr.intersects(clip) {
+                self.current_page = l.page;
+            } else if let Some(vp) = visible_page {
+                self.current_page = vp;
+            } else {
+                self.current_page = l.page;
+            }
+        } else if let Some(vp) = visible_page {
             self.current_page = vp;
         } else if let Some(l) = lay.lines.get(caret_line) {
             self.current_page = l.page;
@@ -5179,5 +6763,91 @@ mod tests {
         assert!(t.doc.paras[0].string().contains("New intro paragraph"));
         assert_eq!(t.doc.paras[1].fmt.image_id, 1);
         assert_eq!(t.doc.image(1).unwrap().anchor, crate::doc::ImageAnchor::Block);
+    }
+
+    #[test]
+    fn two_page_hit_testing_and_carousel_render_multi_page() {
+        let ctx = egui::Context::default();
+        let mut book = crate::fonts::FontBook::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {
+            book = crate::fonts::install(&ctx);
+        });
+        out.textures_delta.clear();
+
+        let mut doc = Document::default();
+        doc.insert_text(Pos::new(0, 0), "Page One Alpha", CharStyle::default());
+        for (i, label) in ["Page Two Beta", "Page Three Gamma", "Page Four Delta", "Page Five Epsilon"].iter().enumerate() {
+            let mut p = crate::doc::Para::new(CharStyle::default(), ParaFmt { page_break_before: true, ..ParaFmt::default() });
+            p.text = label.chars().collect();
+            p.styles = vec![CharStyle::default(); p.text.len()];
+            doc.paras.push(p);
+            let _ = i;
+        }
+        let mut tab = Tab::new(42, "MultiPage".into(), doc);
+        let th = Theme::light();
+        let doc_id = egui::Id::unique("carousel-test-doc");
+        let mut cmds = Vec::new();
+
+        // 1. Two-page hit testing: clicking inside Page 2 (right column) must hit paragraph 1, not paragraph 0!
+        let opts_two = ViewOpts {
+            zoom: 0.7,
+            draft: false,
+            show_marks: false,
+            margin_guides: true,
+            block_cursor: false,
+            header_footer: true,
+            matches: &[],
+            theme: &th,
+            book: &book,
+            fonts_rev: 1,
+            speller: None,
+            mode: DocMode::Editing,
+            shortcuts: ShortcutPreset::default(),
+            pdf_filter: crate::pdf::PdfReadFilter::Original,
+            pdf_matches: &[],
+            pdf_active_match: None,
+            two_page: true,
+            carousel: false,
+            focus_mode: false,
+        };
+        let mut hit_p1 = Pos::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let lay = tab.layout(ui.ctx(), &opts_two);
+            assert_eq!(lay.pages, 5);
+            let csz = lay.canvas_size(1400.0);
+            let canvas = Rect::from_min_size(Pos2::ZERO, csz);
+            let p1_origin = lay.page_origin(1, canvas.width());
+            let click_on_p1 = canvas.min + p1_origin.to_vec2() + lay.content_offset + vec2(12.0, 6.0);
+            hit_p1 = tab.hit(&lay, canvas, click_on_p1);
+            tab.show(ui, &opts_two, doc_id, &mut cmds);
+        });
+        out.textures_delta.clear();
+        assert_eq!(hit_p1.p, 1, "Clicking on right-hand page 2 in two-page layout must hit paragraph 1");
+
+        // 2. Carousel view renders page 0 centered + receding right pages, then glides cleanly to page 2!
+        let opts_carousel = ViewOpts {
+            two_page: false,
+            carousel: true,
+            ..opts_two
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            tab.show(ui, &opts_carousel, doc_id, &mut cmds);
+        });
+        out.textures_delta.clear();
+        assert_eq!(tab.carousel_page, 0);
+
+        tab.carousel_page = 2;
+        tab.carousel_anim = 1.4; // mid-transition frame
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            tab.show(ui, &opts_carousel, doc_id, &mut cmds);
+        });
+        out.textures_delta.clear();
+        // Settled frame on page 2
+        tab.carousel_anim = 2.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            tab.show(ui, &opts_carousel, doc_id, &mut cmds);
+        });
+        out.textures_delta.clear();
+        assert_eq!(tab.current_page, 2);
     }
 }

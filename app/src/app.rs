@@ -87,6 +87,8 @@ pub enum Action {
     OpenSignaturePad,
     ClearPdfAnnotations,
     ToggleTwoPageSpread,
+    ToggleCarouselView,
+    SetPageViewMode(crate::layout::PageViewMode),
     ToggleFocusMode,
     ToggleSplitView,
     SwapSplitPanes,
@@ -209,6 +211,8 @@ pub struct Config {
     pub duotone_icons: bool,
     pub pdf_filter: String,
     pub two_page_spread: bool,
+    #[serde(default)]
+    pub page_view_mode: crate::layout::PageViewMode,
     pub focus_mode: bool,
     pub word_goal: u32,
     #[serde(default)]
@@ -240,6 +244,7 @@ impl Default for Config {
             duotone_icons: true,
             pdf_filter: "original".into(),
             two_page_spread: false,
+            page_view_mode: crate::layout::PageViewMode::Single,
             focus_mode: false,
             word_goal: 0,
             chip_styles: Vec::new(),
@@ -341,6 +346,7 @@ pub struct App {
     pub book: FontBook,
     pub zoom: f32,
     pub zoom_mode: ZoomMode,
+    pre_view_zoom: Option<(f32, ZoomMode)>,
     pub draft: bool,
     pub show_toolbar: bool,
     pub show_status: bool,
@@ -415,6 +421,10 @@ impl App {
             o.tessellation_options.feathering = true;
         });
         let mut cfg = if screenshot.is_some() { Config::default() } else { load_config() };
+        if cfg.page_view_mode == crate::layout::PageViewMode::Single && cfg.two_page_spread {
+            cfg.page_view_mode = crate::layout::PageViewMode::TwoPage;
+        }
+        cfg.two_page_spread = cfg.page_view_mode.is_two_page();
         let mut preset = crate::theme::sanitize_preset(
             modernrust::ThemePreset::from_name(&cfg.theme_id).unwrap_or(if cfg.dark {
                 modernrust::ThemePreset::FluentDark
@@ -446,6 +456,7 @@ impl App {
             book,
             zoom: ZOOM_START,
             zoom_mode: ZoomMode::Percent,
+            pre_view_zoom: None,
             draft: false,
             show_toolbar: true,
             show_status: true,
@@ -1467,16 +1478,93 @@ impl App {
     }
 
     pub fn effective_zoom(&self) -> f32 {
-        let pg = self.tab_ref().doc.page;
+        let t = self.tab_ref();
+        let pg = t.doc.page;
+        let (pw_in, ph_in) = t
+            .pdf_view
+            .as_ref()
+            .filter(|pv| pv.is_exact())
+            .and_then(|pv| pv.page_dims_pt.get(t.current_page).or_else(|| pv.page_dims_pt.first()))
+            .map_or((pg.width, pg.height), |&(w_pt, h_pt)| ((w_pt / 72.0).max(1.0), (h_pt / 72.0).max(1.0)));
         let w = (self.view_size.x - 2.0 * layout::PAGE_GAP - 16.0).max(100.0);
         let h = (self.view_size.y - 2.0 * layout::PAGE_GAP - 24.0).max(100.0);
+        let pvm = if self.draft || t.doc.pageless {
+            crate::layout::PageViewMode::Single
+        } else {
+            self.cfg.page_view_mode
+        };
         let z = match self.zoom_mode {
             ZoomMode::Percent => self.zoom,
-            ZoomMode::PageWidth => w / (pg.width * BASE_PPI),
+            ZoomMode::PageWidth => match pvm {
+                crate::layout::PageViewMode::Single => w / (pw_in * BASE_PPI),
+                crate::layout::PageViewMode::TwoPage => (w - layout::PAGE_GAP).max(100.0) / (pw_in * 2.0 * BASE_PPI),
+                crate::layout::PageViewMode::Carousel => (w * 0.62) / (pw_in * BASE_PPI),
+            },
             ZoomMode::MarginWidth => w / ((pg.width - pg.margin_left - pg.margin_right + 0.4) * BASE_PPI),
-            ZoomMode::FullPage => (w / (pg.width * BASE_PPI)).min(h / (pg.height * BASE_PPI)),
+            ZoomMode::FullPage => match pvm {
+                crate::layout::PageViewMode::Single => (w / (pw_in * BASE_PPI)).min(h / (ph_in * BASE_PPI)),
+                crate::layout::PageViewMode::TwoPage => {
+                    ((w - layout::PAGE_GAP).max(100.0) / (pw_in * 2.0 * BASE_PPI)).min(h / (ph_in * BASE_PPI))
+                }
+                crate::layout::PageViewMode::Carousel => {
+                    ((w * 0.56) / (pw_in * BASE_PPI)).min(((h - 42.0).max(120.0)) / (ph_in * BASE_PPI))
+                }
+            },
         };
         (z.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() / 100.0
+    }
+
+    pub fn set_page_view_mode(&mut self, mode: crate::layout::PageViewMode) {
+        use crate::layout::PageViewMode;
+        let prev = self.cfg.page_view_mode;
+        self.cfg.page_view_mode = mode;
+        self.cfg.two_page_spread = mode.is_two_page();
+
+        match mode {
+            PageViewMode::Single => {
+                if let Some((z, zm)) = self.pre_view_zoom.take() {
+                    if self.zoom_mode == ZoomMode::FullPage {
+                        self.zoom = z;
+                        self.zoom_mode = zm;
+                    }
+                }
+                self.toast("Single-page layout enabled".into());
+            }
+            PageViewMode::TwoPage => {
+                self.draft = false;
+                let pages = {
+                    let t = self.tab();
+                    t.doc.pageless = false;
+                    t.cached_pages()
+                };
+                // Auto-fit both pages side-by-side if current zoom would overflow the viewport width
+                let cur_z = self.effective_zoom();
+                let pg_w = self.tab_ref().doc.page.width * BASE_PPI * cur_z;
+                if prev != PageViewMode::TwoPage && pg_w * 2.0 + layout::PAGE_GAP * 3.0 > self.view_size.x {
+                    self.pre_view_zoom.get_or_insert((self.zoom, self.zoom_mode));
+                    self.zoom_mode = ZoomMode::FullPage;
+                }
+                if pages < 2 {
+                    self.toast("Two-page layout enabled (add a second page to view side by side)".into());
+                } else {
+                    self.toast("Two-page layout enabled".into());
+                }
+            }
+            PageViewMode::Carousel => {
+                self.draft = false;
+                {
+                    let t = self.tab();
+                    t.doc.pageless = false;
+                    t.sync_carousel_to_current();
+                }
+                if prev != PageViewMode::Carousel {
+                    self.pre_view_zoom.get_or_insert((self.zoom, self.zoom_mode));
+                    self.zoom_mode = ZoomMode::FullPage;
+                }
+                self.toast("Carousel document view enabled — scroll or click pages to browse".into());
+            }
+        }
+        self.save_config();
     }
 
     pub fn force_quit(&mut self, ctx: &egui::Context) {
@@ -1798,9 +1886,13 @@ impl App {
                 }
                 Action::SetZoom(z) => {
                     self.zoom_mode = ZoomMode::Percent;
+                    self.pre_view_zoom = None;
                     self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
                 }
-                Action::ZoomMode(m) => self.zoom_mode = m,
+                Action::ZoomMode(m) => {
+                    self.pre_view_zoom = None;
+                    self.zoom_mode = m;
+                }
                 Action::ZoomIn | Action::ZoomOut => {
                     let z = self.effective_zoom();
                     let steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
@@ -1810,6 +1902,7 @@ impl App {
                         steps.iter().rev().copied().find(|s| *s < z - 0.001).unwrap_or(ZOOM_MIN)
                     };
                     self.zoom_mode = ZoomMode::Percent;
+                    self.pre_view_zoom = None;
                     self.zoom = nz;
                 }
                 Action::Draft(d) => self.draft = d,
@@ -1949,13 +2042,23 @@ impl App {
                     }
                 }
                 Action::ToggleTwoPageSpread => {
-                    self.cfg.two_page_spread = !self.cfg.two_page_spread;
-                    self.save_config();
-                    self.toast(if self.cfg.two_page_spread {
-                        "Two-page book spread enabled".into()
+                    let next = if self.cfg.page_view_mode.is_two_page() {
+                        crate::layout::PageViewMode::Single
                     } else {
-                        "Single-page layout enabled".into()
-                    });
+                        crate::layout::PageViewMode::TwoPage
+                    };
+                    self.set_page_view_mode(next);
+                }
+                Action::ToggleCarouselView => {
+                    let next = if self.cfg.page_view_mode.is_carousel() {
+                        crate::layout::PageViewMode::Single
+                    } else {
+                        crate::layout::PageViewMode::Carousel
+                    };
+                    self.set_page_view_mode(next);
+                }
+                Action::SetPageViewMode(m) => {
+                    self.set_page_view_mode(m);
                 }
                 Action::ToggleFocusMode => {
                     self.cfg.focus_mode = !self.cfg.focus_mode;
@@ -3977,6 +4080,7 @@ impl eframe::App for App {
             let zd = ui.input(|i| i.zoom_delta());
             if zd != 1.0 && ui.rect_contains_pointer(full) {
                 self.zoom_mode = ZoomMode::Percent;
+                self.pre_view_zoom = None;
                 self.zoom = (zoom * zd).clamp(ZOOM_MIN, ZOOM_MAX);
             }
             let zoom = self.effective_zoom();
@@ -4081,7 +4185,8 @@ impl eframe::App for App {
                     pdf_filter: crate::pdf::PdfReadFilter::from_id(&self.cfg.pdf_filter),
                     pdf_matches: &pdf_matches,
                     pdf_active_match,
-                    two_page: self.cfg.two_page_spread,
+                    two_page: self.cfg.page_view_mode.is_two_page(),
+                    carousel: self.cfg.page_view_mode.is_carousel(),
                     focus_mode: self.cfg.focus_mode,
                 };
                 use crate::scrollbar::{scrollbar, SIZE};
@@ -4158,33 +4263,45 @@ impl eframe::App for App {
                     }
                     self.paste_plain_next = false;
 
-                    let doc_rect = egui::Rect::from_min_max(area.min, area.max - vec2(SIZE, SIZE));
-                    let vbar = egui::Rect::from_min_max(egui::pos2(doc_rect.max.x, area.min.y), egui::pos2(area.max.x, doc_rect.max.y));
-                    let hbar = egui::Rect::from_min_max(egui::pos2(area.min.x, doc_rect.max.y), egui::pos2(doc_rect.max.x, area.max.y));
-                    let corner = egui::Rect::from_min_max(doc_rect.max, area.max);
-                    let mut sa = egui::ScrollArea::both()
-                        .id_salt(("doc", tab_id))
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                    if let Some(o) = tab.pending_scroll.take() {
-                        sa = sa.scroll_offset(o);
-                    }
-                    let out = ui.scope_builder(egui::UiBuilder::new().max_rect(doc_rect), |ui| sa.show(ui, |ui| tab.show(ui, &opts, doc_id, &mut cmds))).inner;
-                    caret_screen_rect = out.inner.1;
-                    let off = out.state.clamped_offset();
-                    let (content, view) = (out.content_size, out.inner_rect.size());
-                    let primary_max_y = (content.y - view.y).max(0.0);
-                    let primary_frac = if primary_max_y > 1.0 { (off.y / primary_max_y).clamp(0.0, 1.0) } else { 0.0 };
-                    let sid = egui::Id::unique(("sb", tab_id));
-                    if let Some(y) = scrollbar(ui, vbar, true, off.y, content.y, view.y, &th, sid.with("v")) {
-                        tab.pending_scroll = Some(vec2(off.x, y));
-                        ctx.request_repaint();
-                    }
-                    if let Some(x) = scrollbar(ui, hbar, false, off.x, content.x, view.x, &th, sid.with("h")) {
-                        tab.pending_scroll = Some(vec2(x, off.y));
-                        ctx.request_repaint();
-                    }
-                    ui.painter().rect_filled(corner, 0.0, th.chrome);
+                    let carousel_active = opts.carousel && !opts.draft && !tab.doc.pageless;
+                    let (off, primary_max_y, primary_frac) = if carousel_active {
+                        let out = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                                tab.show(ui, &opts, doc_id, &mut cmds)
+                            })
+                            .inner;
+                        caret_screen_rect = out.1;
+                        (egui::Vec2::ZERO, 0.0, 0.0)
+                    } else {
+                        let doc_rect = egui::Rect::from_min_max(area.min, area.max - vec2(SIZE, SIZE));
+                        let vbar = egui::Rect::from_min_max(egui::pos2(doc_rect.max.x, area.min.y), egui::pos2(area.max.x, doc_rect.max.y));
+                        let hbar = egui::Rect::from_min_max(egui::pos2(area.min.x, doc_rect.max.y), egui::pos2(doc_rect.max.x, area.max.y));
+                        let corner = egui::Rect::from_min_max(doc_rect.max, area.max);
+                        let mut sa = egui::ScrollArea::both()
+                            .id_salt(("doc", tab_id))
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                        if let Some(o) = tab.pending_scroll.take() {
+                            sa = sa.scroll_offset(o);
+                        }
+                        let out = ui.scope_builder(egui::UiBuilder::new().max_rect(doc_rect), |ui| sa.show(ui, |ui| tab.show(ui, &opts, doc_id, &mut cmds))).inner;
+                        caret_screen_rect = out.inner.1;
+                        let off = out.state.clamped_offset();
+                        let (content, view) = (out.content_size, out.inner_rect.size());
+                        let primary_max_y = (content.y - view.y).max(0.0);
+                        let primary_frac = if primary_max_y > 1.0 { (off.y / primary_max_y).clamp(0.0, 1.0) } else { 0.0 };
+                        let sid = egui::Id::unique(("sb", tab_id));
+                        if let Some(y) = scrollbar(ui, vbar, true, off.y, content.y, view.y, &th, sid.with("v")) {
+                            tab.pending_scroll = Some(vec2(off.x, y));
+                            ctx.request_repaint();
+                        }
+                        if let Some(x) = scrollbar(ui, hbar, false, off.x, content.x, view.x, &th, sid.with("h")) {
+                            tab.pending_scroll = Some(vec2(x, off.y));
+                            ctx.request_repaint();
+                        }
+                        ui.painter().rect_filled(corner, 0.0, th.chrome);
+                        (off, primary_max_y, primary_frac)
+                    };
                     // format painter: paint the copied look onto the next selection made with the mouse
                     if let Some((st, f)) = self.painter_style {
                         if ui.input(|i| i.pointer.primary_released()) && tab.has_selection() {
@@ -4300,6 +4417,7 @@ impl eframe::App for App {
                         pdf_matches: &[],
                         pdf_active_match: None,
                         two_page: false,
+                        carousel: false,
                         focus_mode: false,
                     };
 
@@ -5271,6 +5389,7 @@ mod tests {
             book,
             zoom: ZOOM_START,
             zoom_mode: ZoomMode::Percent,
+            pre_view_zoom: None,
             draft: false,
             show_toolbar: true,
             show_status: true,
@@ -5569,6 +5688,7 @@ mod tests {
             pdf_matches: &[],
             pdf_active_match: None,
             two_page: false,
+            carousel: false,
             focus_mode: false,
         };
         let doc_id = egui::Id::unique("pdf-deselect-test");

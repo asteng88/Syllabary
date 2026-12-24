@@ -440,7 +440,6 @@ impl App {
         let mut renamed = None;
         let mut start_edit_title = false;
         let mut stop_edit_title = false;
-        let can_close = self.tabs.len() > 1;
         egui::ScrollArea::horizontal()
             .id_salt("doc-tabs-strip")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -461,7 +460,7 @@ impl App {
                             .corner_radius(8)
                             .inner_margin(Margin {
                                 left: 10,
-                                right: if can_close { 6 } else { 10 },
+                                right: 6,
                                 top: 3,
                                 bottom: 3,
                             })
@@ -490,15 +489,14 @@ impl App {
                                             select_tab = Some(i);
                                         }
                                     }
-                                    if can_close {
-                                        let (r, cr) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
-                                        if cr.hovered() {
-                                            ui.painter().rect_filled(r, 4.0, th.hover);
-                                        }
-                                        icons::draw(ui.painter(), r.shrink(3.5), Icon::Close, th.subtle, th.accent);
-                                        if cr.on_hover_text("Close tab").clicked() {
-                                            close_tab = Some(i);
-                                        }
+                                    let (r, cr) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
+                                    if cr.hovered() {
+                                        ui.painter().rect_filled(r, 4.0, th.hover);
+                                    }
+                                    let close_fg = if cr.hovered() { th.text } else { th.subtle };
+                                    icons::draw(ui.painter(), r.shrink(3.5), Icon::Close, close_fg, th.accent);
+                                    if cr.on_hover_text("Close document").clicked() {
+                                        close_tab = Some(i);
                                     }
                                 });
                             });
@@ -785,7 +783,8 @@ impl App {
                     ("Mode", "▸"),
                     ("Pageless", ""),
                     ("Show print layout", ""),
-                    ("Two-page book spread", ""),
+                    ("Two-page layout", ""),
+                    ("Carousel view", ""),
                     ("Typewriter focus mode", "Ctrl+Shift+T"),
                     ("Show ruler", ""),
                     ("Show outline", "Ctrl+Alt+A"),
@@ -813,14 +812,18 @@ impl App {
             if mcheck(ui, th, pageless, "Pageless", "") {
                 self.act(Action::TogglePageless);
             }
-            if mcheck(ui, th, !self.draft && !pageless, "Show print layout", "") {
+            if mcheck(ui, th, !self.draft && !pageless && self.cfg.page_view_mode == crate::layout::PageViewMode::Single, "Show print layout", "") {
                 if pageless {
                     self.act(Action::TogglePageless);
                 }
                 self.act(Action::Draft(false));
+                self.act(Action::SetPageViewMode(crate::layout::PageViewMode::Single));
             }
-            if mcheck(ui, th, self.cfg.two_page_spread, "Two-page book spread", "") {
+            if mcheck(ui, th, !self.draft && !pageless && self.cfg.page_view_mode.is_two_page(), "Two-page layout", "") {
                 self.act(Action::ToggleTwoPageSpread);
+            }
+            if mcheck(ui, th, !self.draft && !pageless && self.cfg.page_view_mode.is_carousel(), "Carousel view", "") {
+                self.act(Action::ToggleCarouselView);
             }
             if mcheck(ui, th, self.cfg.focus_mode, "Typewriter focus mode", "Ctrl+Shift+T") {
                 self.act(Action::ToggleFocusMode);
@@ -2228,20 +2231,6 @@ impl App {
                 {
                     self.act(Action::ToggleFocusMode);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if self.cfg.two_page_spread { "2-Page ●" } else { "2-Page" })
-                                .size(11.2)
-                                .color(if self.cfg.two_page_spread { th.accent } else { th.subtle }),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("Toggle Two-Page Book Spread")
-                    .clicked()
-                {
-                    self.act(Action::ToggleTwoPageSpread);
-                }
                 sep(ui, th);
                 let pct_txt = format!("{}%", (zoom * 100.0).round() as i32);
                 if ui
@@ -2281,6 +2270,31 @@ impl App {
                     self.act(Action::ZoomOut);
                 }
                 sep(ui, th);
+                let pvm = self.cfg.page_view_mode;
+                if icon_button(
+                    ui,
+                    th,
+                    Icon::Carousel,
+                    "Carousel document view (scroll or click receding pages)",
+                    !draft && !pageless && pvm.is_carousel(),
+                    true,
+                )
+                .clicked()
+                {
+                    self.act(Action::ToggleCarouselView);
+                }
+                if icon_button(
+                    ui,
+                    th,
+                    Icon::TwoPage,
+                    "Two-page layout",
+                    !draft && !pageless && pvm.is_two_page(),
+                    true,
+                )
+                .clicked()
+                {
+                    self.act(Action::ToggleTwoPageSpread);
+                }
                 if icon_button(ui, th, Icon::PageWidth, "Page width", self.zoom_mode == ZoomMode::PageWidth, true).clicked() {
                     self.act(Action::ZoomMode(ZoomMode::PageWidth));
                 }
@@ -2339,7 +2353,14 @@ impl App {
         let ppi = BASE_PPI * zoom;
         let page_w = pg.width * ppi;
         let (cx0, cw) = if t.canvas_w > 0.0 { (t.canvas_x0, t.canvas_w) } else { (rect.min.x, rect.width()) };
-        let x0 = cx0 + ((cw - page_w) / 2.0).max(layout::PAGE_GAP);
+        let x0 = if self.cfg.page_view_mode.is_two_page() && t.cached_pages() >= 2 {
+            let spread_w = page_w * 2.0 + layout::PAGE_GAP;
+            let base_x = cx0 + ((cw - spread_w) * 0.5).max(layout::PAGE_GAP);
+            let col = t.current_page % 2;
+            base_x + col as f32 * (page_w + layout::PAGE_GAP)
+        } else {
+            cx0 + ((cw - page_w) / 2.0).max(layout::PAGE_GAP)
+        };
         let band = egui::Rect::from_min_max(egui::pos2(x0, rect.min.y + 3.0), egui::pos2(x0 + page_w, rect.max.y - 3.0));
         p.rect_filled(band, 4.0, th.surface_subtle);
         let ml = x0 + pg.margin_left * ppi;

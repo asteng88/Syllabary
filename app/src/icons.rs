@@ -53,6 +53,8 @@ pub enum Icon {
     ZoomOut,
     PageWidth,
     FullPage,
+    TwoPage,
+    Carousel,
     Sun,
     Moon,
     Close,
@@ -186,6 +188,8 @@ impl Icon {
         (Self::ZoomOut, "Zoom Out", "View & Chrome"),
         (Self::PageWidth, "Fit Width", "View & Chrome"),
         (Self::FullPage, "Full Page", "View & Chrome"),
+        (Self::TwoPage, "Two-Page Layout", "View & Chrome"),
+        (Self::Carousel, "Carousel View", "View & Chrome"),
         (Self::Preferences, "Preferences", "View & Chrome"),
         (Self::Shortcuts, "Shortcuts", "View & Chrome"),
         (Self::About, "About", "View & Chrome"),
@@ -824,6 +828,36 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, fg: Color32, accent: Color32) {
             line(p, (0.32, 0.34), (0.68, 0.34), ac);
             line(p, (0.32, 0.50), (0.68, 0.50), st_thin);
             line(p, (0.32, 0.66), (0.56, 0.66), st_thin);
+        }
+        Icon::TwoPage => {
+            let left = Rect::from_min_max(pt(0.08, 0.14), pt(0.47, 0.86));
+            let right = Rect::from_min_max(pt(0.53, 0.14), pt(0.92, 0.86));
+            p.rect_filled(left, 2.0, tint);
+            p.rect_filled(right, 2.0, tint);
+            p.rect_stroke(left, 2.0, st, egui::StrokeKind::Inside);
+            p.rect_stroke(right, 2.0, st, egui::StrokeKind::Inside);
+            line(p, (0.16, 0.34), (0.39, 0.34), ac);
+            line(p, (0.16, 0.52), (0.39, 0.52), st_thin);
+            line(p, (0.16, 0.68), (0.33, 0.68), st_thin);
+            line(p, (0.61, 0.34), (0.84, 0.34), ac);
+            line(p, (0.61, 0.52), (0.84, 0.52), st_thin);
+            line(p, (0.61, 0.68), (0.78, 0.68), st_thin);
+        }
+        Icon::Carousel => {
+            // Classic Time Machine / Cover Flow receding page cascade:
+            // Furthest right page -> middle right page -> prominent foreground page
+            let p3 = Rect::from_min_max(pt(0.68, 0.30), pt(0.92, 0.70));
+            p.rect_filled(p3, 1.5, tint.gamma_multiply(0.7));
+            p.rect_stroke(p3, 1.5, st_thin, egui::StrokeKind::Inside);
+            let p2 = Rect::from_min_max(pt(0.46, 0.21), pt(0.76, 0.79));
+            p.rect_filled(p2, 2.0, tint);
+            p.rect_stroke(p2, 2.0, st, egui::StrokeKind::Inside);
+            let p1 = Rect::from_min_max(pt(0.10, 0.12), pt(0.54, 0.88));
+            p.rect_filled(p1, 2.5, tint_strong);
+            p.rect_stroke(p1, 2.5, ac, egui::StrokeKind::Inside);
+            line(p, (0.20, 0.34), (0.44, 0.34), ac_bold);
+            line(p, (0.20, 0.52), (0.44, 0.52), st_thin);
+            line(p, (0.20, 0.68), (0.38, 0.68), st_thin);
         }
         Icon::Sun => {
             let c = r.center();

@@ -5,6 +5,7 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat, TextWrapping},
     Color32, FontId, Galley, Pos2, Rect, Stroke, Vec2,
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::doc::{
@@ -12,6 +13,130 @@ use crate::doc::{
     TabKind, TabStop, TableCellSpec,
 };
 use crate::fonts::FontBook;
+
+/// Active print-layout page arrangement mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum PageViewMode {
+    /// Classic single vertical column of pages.
+    #[default]
+    Single,
+    /// Two pages displayed side by side per row for multi-page documents.
+    TwoPage,
+    /// Apple Time Machine / Cover Flow style interactive page carousel.
+    Carousel,
+}
+
+impl PageViewMode {
+    pub fn is_two_page(self) -> bool {
+        self == Self::TwoPage
+    }
+
+    pub fn is_carousel(self) -> bool {
+        self == Self::Carousel
+    }
+}
+
+/// Computed screen geometry for a single page card in Carousel View.
+#[derive(Clone, Copy, Debug)]
+pub struct CarouselSlot {
+    pub page: usize,
+    /// Continuous signed distance from the animated center (`page as f32 - anim_pos`).
+    pub dist: f32,
+    /// Uniform scale relative to the center page (`1.0` at center, shrinking smoothly outward).
+    pub scale: f32,
+    /// Opacity multiplier (1.0 for visible slots, fading gently to 0 at the outer edge).
+    pub opacity: f32,
+    /// Screen-space rectangle of this page card.
+    pub rect: Rect,
+}
+
+/// Computes back-to-front carousel page slots, the number of side pages visible per side (2..=4),
+/// and the maximum vertical scroll offset for the center page.
+pub fn compute_carousel_slots(
+    viewport: Rect,
+    page_size: Vec2,
+    num_pages: usize,
+    anim_pos: f32,
+    vscroll: f32,
+) -> (Vec<CarouselSlot>, usize, f32) {
+    if num_pages == 0 {
+        return (Vec::new(), 2, 0.0);
+    }
+    const HUD_H: f32 = 40.0;
+    const PAD_Y: f32 = 14.0;
+    const SCALE_RATIO: f32 = 0.82;
+    const STEP_RATIO: f32 = 0.78;
+
+    let stage_top = viewport.min.y + PAD_Y;
+    let stage_h = (viewport.height() - HUD_H - PAD_Y * 2.0).max(120.0);
+    let max_vscroll = (page_size.y - stage_h).max(0.0);
+    let vscroll_clamped = vscroll.clamp(0.0, max_vscroll);
+
+    // Dynamically display 2 to 4 receding pages on each side depending on available horizontal real estate.
+    let avail_side = ((viewport.width() - page_size.x) * 0.5 - 18.0).max(72.0);
+    let max_side: usize = if avail_side >= 310.0 {
+        4
+    } else if avail_side >= 200.0 {
+        3
+    } else {
+        2
+    };
+
+    let geom = |u: f32| -> f32 { (1.0 - STEP_RATIO.powf(u)) / (1.0 - STEP_RATIO) };
+    let max_geom = geom(max_side as f32).max(1.0);
+    let base_peek = (avail_side / max_geom).clamp(38.0, (page_size.x * 0.56).max(52.0));
+
+    let center_x = viewport.center().x;
+    let center_y = if max_vscroll > 0.0 {
+        stage_top - vscroll_clamped
+    } else {
+        stage_top + (stage_h - page_size.y) * 0.5
+    };
+
+    let mut slots = Vec::with_capacity(max_side * 2 + 3);
+    let max_vis = max_side as f32 + 0.85;
+    for k in 0..num_pages {
+        let dist = k as f32 - anim_pos;
+        let abs_d = dist.abs();
+        if abs_d > max_vis {
+            continue;
+        }
+        let scale = SCALE_RATIO.powf(abs_d);
+        let w = page_size.x * scale;
+        let h = page_size.y * scale;
+        let reach = base_peek * geom(abs_d);
+        let x = if dist >= 0.0 {
+            let right_edge = center_x + page_size.x * 0.5 + reach;
+            right_edge - w
+        } else {
+            center_x - page_size.x * 0.5 - reach
+        };
+        let side_y = stage_top + (stage_h - h) * 0.5 - 4.0 * abs_d;
+        let blend = abs_d.clamp(0.0, 1.0);
+        let y = center_y * (1.0 - blend) + side_y * blend;
+        let opacity = if abs_d <= max_side as f32 {
+            1.0
+        } else {
+            (1.0 - (abs_d - max_side as f32) / 0.85).clamp(0.0, 1.0)
+        };
+        slots.push(CarouselSlot {
+            page: k,
+            dist,
+            scale,
+            opacity,
+            rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+        });
+    }
+
+    // Painter's order: draw furthest pages first, active center page last (on top).
+    slots.sort_by(|a, b| {
+        b.dist
+            .abs()
+            .total_cmp(&a.dist.abs())
+            .then_with(|| b.page.cmp(&a.page))
+    });
+    (slots, max_side, max_vscroll)
+}
 
 /// egui points per inch at 100 % zoom.
 pub const BASE_PPI: f32 = 96.0;
@@ -609,9 +734,6 @@ struct Shaped {
     leaders: Vec<(usize, Leader)>,
 }
 
-/// Lays out `para.text[from..to]` in a column starting `row_x` from the column's left edge,
-/// resolving tab stops (left / center / right / decimal, with leaders) by iterative relayout.
-#[allow(clippy::too_many_arguments)]
 /// Builds a single-line `LayoutJob` for Smart Justification with per-space word-spacing
 /// delta (positive to expand, negative to shrink) and subtle inter-character tracking delta.
 #[allow(clippy::too_many_arguments)]
@@ -1943,10 +2065,10 @@ pub fn build(ctx: &egui::Context, doc: &Document, book: &FontBook, zoom: f32, dr
 }
 
 impl PageLayout {
-    /// Returns true if two-page book spread fits cleanly inside `canvas_w`.
+    /// Returns true if two-page side-by-side layout is active for this document.
     #[inline]
-    pub fn uses_two_page(&self, canvas_w: f32) -> bool {
-        self.two_page && !self.draft && self.pages >= 2 && canvas_w >= self.page_size.x * 2.0 + PAGE_GAP * 3.0
+    pub fn uses_two_page(&self, _canvas_w: f32) -> bool {
+        self.two_page && !self.draft && self.pages >= 2
     }
 
     /// Top-left of page `k` relative to the document canvas origin.
@@ -2175,7 +2297,7 @@ mod tests {
     }
 
     #[test]
-    fn two_page_spread_pairs_pages_and_falls_back_when_narrow() {
+    fn two_page_spread_pairs_pages_side_by_side_and_centers_single_page() {
         let lay = PageLayout {
             lines: Vec::new(),
             cells: Vec::new(),
@@ -2198,11 +2320,59 @@ mod tests {
         assert!(p2.y > p0.y + lay.page_size.y);
         assert_eq!(p2.x, p0.x);
 
-        // Narrow viewport: automatically falls back to single-column stacking
+        // Narrower viewport: keeps two pages paired and expands canvas width for horizontal scroll
         let narrow_w = 600.0;
-        let np0 = lay.page_origin(0, narrow_w);
-        let np1 = lay.page_origin(1, narrow_w);
-        assert_eq!(np0.x, np1.x);
-        assert!(np1.y > np0.y + lay.page_size.y);
+        let csz = lay.canvas_size(narrow_w);
+        assert!(csz.x >= lay.page_size.x * 2.0 + PAGE_GAP * 3.0);
+        let np0 = lay.page_origin(0, csz.x);
+        let np1 = lay.page_origin(1, csz.x);
+        assert_eq!(np0.y, np1.y);
+        assert!(np1.x > np0.x + lay.page_size.x);
+
+        // Single-page document stays centered even when two_page is enabled
+        let single = PageLayout { pages: 1, ..lay };
+        assert!(!single.uses_two_page(wide_w));
+    }
+
+    #[test]
+    fn carousel_slots_scale_recede_right_then_left_and_adapt_to_width() {
+        let page_sz = Vec2::new(440.0, 570.0);
+
+        // Narrow viewport -> 2 side pages per side
+        let narrow_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 700.0));
+        let (slots_n, max_side_n, _) = compute_carousel_slots(narrow_vp, page_sz, 8, 0.0, 0.0);
+        assert_eq!(max_side_n, 2);
+        // Active center page is drawn last (on top)
+        assert_eq!(slots_n.last().unwrap().page, 0);
+        assert!((slots_n.last().unwrap().scale - 1.0).abs() < 0.001);
+
+        // Medium viewport -> 3 side pages per side
+        let med_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let (_, max_side_m, _) = compute_carousel_slots(med_vp, page_sz, 8, 0.0, 0.0);
+        assert_eq!(max_side_m, 3);
+
+        // Wide viewport -> 4 side pages per side, receding to the right and getting smaller
+        let wide_vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 720.0));
+        let (slots_w, max_side_w, _) = compute_carousel_slots(wide_vp, page_sz, 8, 0.0, 0.0);
+        assert_eq!(max_side_w, 4);
+        let by_page = |pg: usize| slots_w.iter().find(|s| s.page == pg).copied().unwrap();
+        for pg in 0..4 {
+            let cur = by_page(pg);
+            let next = by_page(pg + 1);
+            assert!(next.scale < cur.scale, "page {} should be smaller than page {}", pg + 1, pg);
+            assert!(next.rect.max.x > cur.rect.max.x, "page {} should peek to the right of page {}", pg + 1, pg);
+        }
+
+        // After scrolling to page 3, pages 0..2 sit to the left (shrinking leftward) and pages 4..7 to the right
+        let (slots_mid, _, _) = compute_carousel_slots(wide_vp, page_sz, 8, 3.0, 0.0);
+        assert_eq!(slots_mid.last().unwrap().page, 3);
+        let p3 = slots_mid.iter().find(|s| s.page == 3).unwrap();
+        let p2 = slots_mid.iter().find(|s| s.page == 2).unwrap();
+        let p1 = slots_mid.iter().find(|s| s.page == 1).unwrap();
+        let p4 = slots_mid.iter().find(|s| s.page == 4).unwrap();
+        assert!(p2.rect.min.x < p3.rect.min.x);
+        assert!(p1.rect.min.x < p2.rect.min.x);
+        assert!(p1.scale < p2.scale && p2.scale < p3.scale);
+        assert!(p4.rect.max.x > p3.rect.max.x && p4.scale < p3.scale);
     }
 }

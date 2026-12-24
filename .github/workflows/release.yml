@@ -179,12 +179,50 @@ jobs:
         shell: bash
         env:
           APP_VERSION: ${{ needs.check-version.outputs.version }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          mkdir -p dist/Syllabary.app/Contents/MacOS dist/Syllabary.app/Contents/Resources
-          cp app/target/release/syllabary dist/Syllabary.app/Contents/MacOS/syllabary
-          chmod +x dist/Syllabary.app/Contents/MacOS/syllabary
+          set -euo pipefail
 
-          cat > dist/Syllabary.app/Contents/Info.plist <<EOF
+          STAGE_DIR="dist/dmg-stage"
+          APP_DIR="${STAGE_DIR}/Syllabary.app"
+          rm -rf dist/dmg-stage dist/Syllabary.app dist/syllabary-macos-arm64.dmg
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+          # 1. Copy executable and PkgInfo
+          cp app/target/release/syllabary "${APP_DIR}/Contents/MacOS/syllabary"
+          chmod +x "${APP_DIR}/Contents/MacOS/syllabary"
+          printf 'APPL????' > "${APP_DIR}/Contents/PkgInfo"
+
+          # 2. Build an Apple-native Retina .icns from the 1024x1024 master PNG via iconutil
+          ICONSET="dist/syllabary.iconset"
+          rm -rf "$ICONSET"
+          mkdir -p "$ICONSET"
+          SRC_PNG="app/assets/icons/syllabary.png"
+          sips -z 16 16     "$SRC_PNG" --out "$ICONSET/icon_16x16.png" >/dev/null
+          sips -z 32 32     "$SRC_PNG" --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     "$SRC_PNG" --out "$ICONSET/icon_32x32.png" >/dev/null
+          sips -z 64 64     "$SRC_PNG" --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   "$SRC_PNG" --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256   "$SRC_PNG" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "$SRC_PNG" --out "$ICONSET/icon_256x256.png" >/dev/null
+          sips -z 512 512   "$SRC_PNG" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   "$SRC_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
+          cp "$SRC_PNG"                      "$ICONSET/icon_512x512@2x.png"
+          iconutil -c icns "$ICONSET" -o "${APP_DIR}/Contents/Resources/syllabary.icns"
+          rm -rf "$ICONSET"
+
+          # Copy document-type icons into Resources
+          for f in app/assets/icons/doc_*.icns; do
+            [ -f "$f" ] && cp "$f" "${APP_DIR}/Contents/Resources/"
+          done
+
+          # 3. Write complete Info.plist with CFBundleIconFile and document associations
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -203,17 +241,158 @@ jobs:
             <string>syllabary</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleIconFile</key>
+            <string>syllabary</string>
+            <key>CFBundleIconName</key>
+            <string>syllabary</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.productivity</string>
             <key>NSHighResolutionCapable</key>
             <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Syllabary Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_wpx</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>wpx</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Word Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_docx</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>docx</string><string>doc</string><string>odt</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>PDF Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_pdf</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>pdf</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Markdown Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_md</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>md</string><string>markdown</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Rich Text Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_rtf</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>rtf</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Plain Text Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_txt</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>txt</string></array>
+              </dict>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Google Docs Shortcut</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>doc_gdoc</string>
+                <key>CFBundleTypeExtensions</key>
+                <array><string>gdoc</string></array>
+              </dict>
+            </array>
           </dict>
           </plist>
           EOF
 
+          # Strip any stray resource forks / extended attributes before signing
+          xattr -cr "${APP_DIR}"
+
+          # 4. Code-sign the .app bundle (Developer ID if configured, otherwise valid ad-hoc bundle seal)
+          NOTARIZED=false
+          if [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+            security import "${RUNNER_TEMP}/cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${APP_DIR}"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              NOTARIZED=true
+            fi
+          else
+            codesign --force --deep --sign - "${APP_DIR}"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          # 5. Stage Applications symlink (+ quarantine note when ad-hoc signed) inside STAGE_DIR
+          #    so hdiutil preserves Syllabary.app as a top-level bundle instead of flattening Contents/!
+          ln -s /Applications "${STAGE_DIR}/Applications"
+          if [ "$NOTARIZED" = false ]; then
+            cat > "${STAGE_DIR}/First Launch on macOS.txt" <<'NOTE'
+          Syllabary for macOS (Apple Silicon)
+          ===================================
+
+          1. Drag "Syllabary.app" into the "Applications" folder.
+          2. Because this open-source release is ad-hoc signed (not notarized with a paid Apple Developer ID),
+             macOS Gatekeeper may warn that Syllabary "is damaged and can't be opened" after downloading
+             from a browser.
+
+          To clear the browser download quarantine flag once, open Terminal and run:
+
+              xattr -cr /Applications/Syllabary.app
+
+          Then launch Syllabary normally from Applications or Spotlight.
+          NOTE
+          fi
+
+          # 6. Create and verify compressed DMG from STAGE_DIR
           hdiutil create \
             -volname "Syllabary ${APP_VERSION}" \
-            -srcfolder dist/Syllabary.app \
+            -srcfolder "${STAGE_DIR}" \
             -ov -format UDZO \
+            -imagekey zlib-level=9 \
             "dist/syllabary-macos-arm64.dmg"
+
+          if [ "$NOTARIZED" = true ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist/syllabary-macos-arm64.dmg"
+            xcrun notarytool submit "dist/syllabary-macos-arm64.dmg" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "dist/syllabary-macos-arm64.dmg"
+          fi
+
+          hdiutil verify "dist/syllabary-macos-arm64.dmg"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
