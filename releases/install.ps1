@@ -32,7 +32,7 @@ param(
     [string]$InstallDir = $env:SYLLABARY_INSTALL_DIR,
     [string]$Asset = $env:SYLLABARY_ASSET,
     [string]$AppType = $(if ($env:SYLLABARY_APP_TYPE) { $env:SYLLABARY_APP_TYPE } else { 'desktop' }),
-    [string]$Animation = $(if ($env:SYLLABARY_ANIMATION) { $env:SYLLABARY_ANIMATION } else { 'rings' }),
+    [string]$Animation = $(if ($env:SYLLABARY_ANIMATION) { $env:SYLLABARY_ANIMATION } else { 'burn' }),
     [string]$ApiBaseUrl = $(if ($env:SYLLABARY_API_BASE_URL) { $env:SYLLABARY_API_BASE_URL } else { 'https://api.github.com' }),
     [string]$UninstallRegBase = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
     [string]$StartMenuDir = '',
@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:AppName = 'syllabary'
 $script:Homepage = 'github.com/asteng88/Syllabary'
-$script:Publisher = 'station88'
+$script:Publisher = 'studio88'
 $script:AppId = 'io.github.asteng88.syllabary'
 $script:StartMenuMode = 'true'
 $script:EnvPrefix = 'SYLLABARY'
@@ -163,26 +163,26 @@ function Show-Header {
 
 function Show-Intro {
     $pal = New-Object 'Collections.Generic.Dictionary[string, object]'
-    $pal['a'] = @(254, 243, 196); $pal['b'] = @(252, 230, 171); $pal['c'] = @(253, 224, 168)
-    $pal['d'] = @(254, 218, 151); $pal['e'] = @(255, 209, 133); $pal['f'] = @(248, 209, 149)
-    $pal['g'] = @(246, 208, 149); $pal['h'] = @(247, 207, 146); $pal['i'] = @(248, 206, 141)
-    $pal['j'] = @(247, 205, 140); $pal['k'] = @(253, 203, 125); $pal['l'] = @(246, 204, 138)
-    $pal['m'] = @(246, 203, 137); $pal['n'] = @(246, 201, 133); $pal['o'] = @(247, 200, 128)
-    $pal['p'] = @(245, 200, 130); $pal['q'] = @(246, 199, 128); $pal['r'] = @(247, 198, 125)
-    $pal['s'] = @(245, 197, 124); $pal['t'] = @(249, 186, 82); $pal['u'] = @(200, 172, 131)
-    $pal['v'] = @(251, 161, 49); $pal['w'] = @(224, 145, 31); $pal['x'] = @(212, 140, 35)
-    $pal['y'] = @(198, 130, 34); $pal['z'] = @(158, 135, 99); $pal['A'] = @(189, 129, 45)
-    $pal['B'] = @(187, 120, 30); $pal['C'] = @(164, 116, 49); $pal['D'] = @(179, 107, 38)
-    $pal['E'] = @(136, 91, 33); $pal['F'] = @(125, 84, 33); $pal['G'] = @(123, 80, 28)
-    $pal['H'] = @(120, 78, 28); $pal['I'] = @(118, 77, 28); $pal['J'] = @(114, 77, 32)
-    $pal['K'] = @(116, 76, 28); $pal['L'] = @(113, 74, 28); $pal['M'] = @(111, 73, 29)
-    $pal['N'] = @(109, 72, 28); $pal['O'] = @(130, 57, 43); $pal['P'] = @(108, 71, 28)
-    $pal['Q'] = @(106, 71, 28); $pal['R'] = @(107, 70, 28); $pal['S'] = @(94, 72, 45)
-    $pal['T'] = @(105, 69, 29); $pal['U'] = @(105, 66, 22); $pal['V'] = @(100, 66, 28)
-    $pal['W'] = @(95, 63, 27); $pal['X'] = @(95, 58, 16); $pal['Y'] = @(88, 57, 23)
-    $pal['Z'] = @(64, 56, 48); $pal['0'] = @(64, 40, 38); $pal['1'] = @(31, 34, 47)
-    $pal['2'] = @(21, 29, 48); $pal['3'] = @(19, 20, 29); $pal['4'] = @(4, 21, 41)
-    $pal['5'] = @(2, 11, 34); $pal['6'] = @(0, 2, 23)
+    $pal['a'] = @(255, 246, 189); $pal['b'] = @(255, 233, 167); $pal['c'] = @(255, 229, 161)
+    $pal['d'] = @(255, 226, 166); $pal['e'] = @(255, 223, 154); $pal['f'] = @(255, 220, 162)
+    $pal['g'] = @(255, 218, 150); $pal['h'] = @(253, 214, 152); $pal['i'] = @(255, 215, 133)
+    $pal['j'] = @(254, 209, 136); $pal['k'] = @(247, 208, 147); $pal['l'] = @(245, 208, 150)
+    $pal['m'] = @(253, 206, 134); $pal['n'] = @(247, 205, 142); $pal['o'] = @(247, 204, 139)
+    $pal['p'] = @(246, 202, 138); $pal['q'] = @(248, 202, 130); $pal['r'] = @(245, 202, 136)
+    $pal['s'] = @(247, 200, 129); $pal['t'] = @(245, 199, 129); $pal['u'] = @(229, 189, 130)
+    $pal['v'] = @(206, 176, 128); $pal['w'] = @(247, 159, 28); $pal['x'] = @(237, 155, 33)
+    $pal['y'] = @(189, 157, 107); $pal['z'] = @(231, 149, 32); $pal['A'] = @(218, 147, 43)
+    $pal['B'] = @(217, 141, 34); $pal['C'] = @(212, 135, 26); $pal['D'] = @(205, 135, 37)
+    $pal['E'] = @(204, 126, 35); $pal['F'] = @(163, 128, 79); $pal['G'] = @(147, 100, 37)
+    $pal['H'] = @(127, 82, 40); $pal['I'] = @(122, 79, 27); $pal['J'] = @(119, 78, 31)
+    $pal['K'] = @(121, 76, 24); $pal['L'] = @(114, 74, 27); $pal['M'] = @(111, 74, 30)
+    $pal['N'] = @(115, 73, 24); $pal['O'] = @(109, 72, 28); $pal['P'] = @(108, 71, 29)
+    $pal['Q'] = @(103, 70, 31); $pal['R'] = @(106, 69, 28); $pal['S'] = @(76, 76, 70)
+    $pal['T'] = @(105, 68, 29); $pal['U'] = @(95, 70, 38); $pal['V'] = @(100, 66, 27)
+    $pal['W'] = @(97, 64, 28); $pal['X'] = @(87, 64, 38); $pal['Y'] = @(87, 60, 31)
+    $pal['Z'] = @(97, 58, 14); $pal['0'] = @(88, 56, 22); $pal['1'] = @(68, 57, 42)
+    $pal['2'] = @(38, 40, 33); $pal['3'] = @(14, 22, 45); $pal['4'] = @(26, 9, 36)
+    $pal['5'] = @(0, 9, 30); $pal['6'] = @(0, 0, 30); $pal['7'] = @(0, 0, 13)
     $palFg = New-Object 'Collections.Generic.Dictionary[string, string]'
     $palBg = New-Object 'Collections.Generic.Dictionary[string, string]'
     foreach ($pk in $pal.Keys) {
@@ -191,36 +191,26 @@ function Show-Intro {
         $palBg[$pk] = "$E[48;2;$($pv[0]);$($pv[1]);$($pv[2])m"
     }
     $icon = @(
-        '............cffc............',
-        '..........bccccccb..........',
-        '........cbbdfffgfbcd........',
-        '......cbbdgffghhhhdbdd......',
-        '.....bbcgghhhhhiiijldbd.....',
-        '...ccbhhhhhiiijjlllmmmddd...',
-        '..bbhhhiiijjlllmmmmnnnppdd..',
-        '.ubfijjjllmmmmnnnnpppqqrkdu.',
-        'wwzufilmmmnnnnppoqqqrskeszGG',
-        'vvwAzmiennppoqqqrrsskemzJUEE',
-        'wvvvwAumekqqrrrsssrkeuFXHFEG',
-        'xvCSxvxzulkrssssskeuCXUFFGEG',
-        'xv142SxwyzuoksskeszWXGGGGGEH',
-        'xv11Z22FwwCzskkozTXLGHHGGGFH',
-        'xv21Z3341CwBCuuFXUHIIHHHHHGI',
-        'xv226zcZ34SwyASXKKLKKKIIIIGK',
-        'xv4ZXau3z14FwySRLMLLLLKKKKGL',
-        'yv5Yvta6z121wySUNNMMMLLLLLHL',
-        'yw35Jwaa3412yySUPPPNNNMMLMIN',
-        'yv356zXagO44BySWRRRRPPNNNMKP',
-        'yv053u6ZazO5BySWTTTTTRRPPPLP',
-        'ywB653Zua005BySWVVVTTTTTRRLP',
-        '.yvE666Z1635BySYVVVVVVVTTKP.',
-        '..yvB0666335DySYVWVVVVVVKM..',
-        '...yxvE36335DBSYWWWWVVPTR...',
-        '.....ywxQ566BDSYWWWWVPP.....',
-        '......DywBTFBDSYWWWTVV......',
-        '........DBxBDDSYWVVW........',
-        '..........DDDDSYWW..........',
-        '............DDSY............'
+        '.......ffhf.......',
+        '.....bdbffcfc.....',
+        '....bbdkkkngbc....',
+        '..dcbkknnnoopegg..',
+        '.dannnoooprrrttce.',
+        'BulhmrrrrqsstsijyN',
+        'xwAvljstttttmiyHZK',
+        'xAGzAujqttsiuGZNHI',
+        'wU61EzyumimFWZIIII',
+        'wX333XCDvvMZNIIIII',
+        'wX7vF33CDYZJLLLJIJ',
+        'w2KcyS3UzUOOLLLLJL',
+        'x15EaS61AUVPPOOOLO',
+        'xQ6SSaH2BUVRRRPOMO',
+        'BB67Sl42DUWVVTTTJR',
+        '.zD47752DXWWVVVJP.',
+        '..zzH564DX0WWRQP..',
+        '....zDYREX0WQT....',
+        '.....EBEGXYWW.....',
+        '.......GGX0.......'
     )
     $word = @(
         '..............##.##........##........................',

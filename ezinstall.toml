@@ -6,19 +6,19 @@ repo = "asteng88/Syllabary"
 name = "syllabary"
 tagline = "Syllabary — fast, 100% offline desktop word processor and PDF/DOCX studio"
 homepage = "github.com/asteng88/Syllabary"
-publisher = "station88"
+publisher = "studio88"
 app_id = "io.github.asteng88.syllabary"
 app_type = "desktop"
 categories = ["Office"]
 
 [brand]
 theme = "auto"
-animation = "rings"
-icon = "app/assets/icons/syllabary.ico"
+animation = "burn"
+icon = "app/assets/icons/syllabary.png"
 icon_box = true
-icon_size = 30
+icon_size = 20
 icon_colors = 62
-wordmark = "Syllabary"
+wordmark = "syllabary"
 
 [release]
 require_checksum = false

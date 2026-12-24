@@ -36,7 +36,7 @@ set -eu
 
 APP_NAME="syllabary"
 HOMEPAGE="github.com/asteng88/Syllabary"
-PUBLISHER="station88"
+PUBLISHER="studio88"
 APP_ID="io.github.asteng88.syllabary"
 DEFAULT_APP_TYPE="desktop"
 CATEGORIES="Office;"
@@ -59,7 +59,7 @@ ACCENT_R=238 ACCENT_G=150 ACCENT_B=17
 GRAD_S_R=244 GRAD_S_G=190 GRAD_S_B=107
 GRAD_E_R=186 GRAD_E_G=118 GRAD_E_B=25
 HI_R=250 HI_G=225 HI_B=188
-DEFAULT_ANIMATION="rings"
+DEFAULT_ANIMATION="burn"
 
 PLATFORM_ASSETS=''
 
@@ -491,95 +491,86 @@ intro() {
                 if (f < last) system("sleep 0.03")
             }
         }' <<'EOF'
-P a 254 243 196
-P b 252 230 171
-P c 253 224 168
-P d 254 218 151
-P e 255 209 133
-P f 248 209 149
-P g 246 208 149
-P h 247 207 146
-P i 248 206 141
-P j 247 205 140
-P k 253 203 125
-P l 246 204 138
-P m 246 203 137
-P n 246 201 133
-P o 247 200 128
-P p 245 200 130
-P q 246 199 128
-P r 247 198 125
-P s 245 197 124
-P t 249 186 82
-P u 200 172 131
-P v 251 161 49
-P w 224 145 31
-P x 212 140 35
-P y 198 130 34
-P z 158 135 99
-P A 189 129 45
-P B 187 120 30
-P C 164 116 49
-P D 179 107 38
-P E 136 91 33
-P F 125 84 33
-P G 123 80 28
-P H 120 78 28
-P I 118 77 28
-P J 114 77 32
-P K 116 76 28
-P L 113 74 28
-P M 111 73 29
-P N 109 72 28
-P O 130 57 43
-P P 108 71 28
-P Q 106 71 28
-P R 107 70 28
-P S 94 72 45
-P T 105 69 29
-P U 105 66 22
-P V 100 66 28
-P W 95 63 27
-P X 95 58 16
-P Y 88 57 23
-P Z 64 56 48
-P 0 64 40 38
-P 1 31 34 47
-P 2 21 29 48
-P 3 19 20 29
-P 4 4 21 41
-P 5 2 11 34
-P 6 0 2 23
-I ............cffc............
-I ..........bccccccb..........
-I ........cbbdfffgfbcd........
-I ......cbbdgffghhhhdbdd......
-I .....bbcgghhhhhiiijldbd.....
-I ...ccbhhhhhiiijjlllmmmddd...
-I ..bbhhhiiijjlllmmmmnnnppdd..
-I .ubfijjjllmmmmnnnnpppqqrkdu.
-I wwzufilmmmnnnnppoqqqrskeszGG
-I vvwAzmiennppoqqqrrsskemzJUEE
-I wvvvwAumekqqrrrsssrkeuFXHFEG
-I xvCSxvxzulkrssssskeuCXUFFGEG
-I xv142SxwyzuoksskeszWXGGGGGEH
-I xv11Z22FwwCzskkozTXLGHHGGGFH
-I xv21Z3341CwBCuuFXUHIIHHHHHGI
-I xv226zcZ34SwyASXKKLKKKIIIIGK
-I xv4ZXau3z14FwySRLMLLLLKKKKGL
-I yv5Yvta6z121wySUNNMMMLLLLLHL
-I yw35Jwaa3412yySUPPPNNNMMLMIN
-I yv356zXagO44BySWRRRRPPNNNMKP
-I yv053u6ZazO5BySWTTTTTRRPPPLP
-I ywB653Zua005BySWVVVTTTTTRRLP
-I .yvE666Z1635BySYVVVVVVVTTKP.
-I ..yvB0666335DySYVWVVVVVVKM..
-I ...yxvE36335DBSYWWWWVVPTR...
-I .....ywxQ566BDSYWWWWVPP.....
-I ......DywBTFBDSYWWWTVV......
-I ........DBxBDDSYWVVW........
-I ..........DDDDSYWW..........
-I ............DDSY............
+P a 255 246 189
+P b 255 233 167
+P c 255 229 161
+P d 255 226 166
+P e 255 223 154
+P f 255 220 162
+P g 255 218 150
+P h 253 214 152
+P i 255 215 133
+P j 254 209 136
+P k 247 208 147
+P l 245 208 150
+P m 253 206 134
+P n 247 205 142
+P o 247 204 139
+P p 246 202 138
+P q 248 202 130
+P r 245 202 136
+P s 247 200 129
+P t 245 199 129
+P u 229 189 130
+P v 206 176 128
+P w 247 159 28
+P x 237 155 33
+P y 189 157 107
+P z 231 149 32
+P A 218 147 43
+P B 217 141 34
+P C 212 135 26
+P D 205 135 37
+P E 204 126 35
+P F 163 128 79
+P G 147 100 37
+P H 127 82 40
+P I 122 79 27
+P J 119 78 31
+P K 121 76 24
+P L 114 74 27
+P M 111 74 30
+P N 115 73 24
+P O 109 72 28
+P P 108 71 29
+P Q 103 70 31
+P R 106 69 28
+P S 76 76 70
+P T 105 68 29
+P U 95 70 38
+P V 100 66 27
+P W 97 64 28
+P X 87 64 38
+P Y 87 60 31
+P Z 97 58 14
+P 0 88 56 22
+P 1 68 57 42
+P 2 38 40 33
+P 3 14 22 45
+P 4 26 9 36
+P 5 0 9 30
+P 6 0 0 30
+P 7 0 0 13
+I .......ffhf.......
+I .....bdbffcfc.....
+I ....bbdkkkngbc....
+I ..dcbkknnnoopegg..
+I .dannnoooprrrttce.
+I BulhmrrrrqsstsijyN
+I xwAvljstttttmiyHZK
+I xAGzAujqttsiuGZNHI
+I wU61EzyumimFWZIIII
+I wX333XCDvvMZNIIIII
+I wX7vF33CDYZJLLLJIJ
+I w2KcyS3UzUOOLLLLJL
+I x15EaS61AUVPPOOOLO
+I xQ6SSaH2BUVRRRPOMO
+I BB67Sl42DUWVVTTTJR
+I .zD47752DXWWVVVJP.
+I ..zzH564DX0WWRQP..
+I ....zDYREX0WQT....
+I .....EBEGXYWW.....
+I .......GGX0.......
 W ..............##.##........##........................
 W ..............##.##........##........................
 W ######.##..##.##.##.######.######.######.#####.##..##
