@@ -72,6 +72,7 @@ fn main() -> eframe::Result<()> {
     // Same proportions as the original's maximised window (1899 × 1132).
     let size = if screenshot.is_some() { [1600.0, 954.0] } else { [1440.0, 900.0] };
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("syllabary")
         .with_title(format!("Syllabary v{} - [Untitled1]", updater::CURRENT_VERSION))
         .with_inner_size(size)
         .with_maximized(true)

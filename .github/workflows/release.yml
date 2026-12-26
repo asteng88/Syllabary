@@ -121,19 +121,37 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item app/target/release/syllabary.exe dist/${{ matrix.artifact }}
 
-      - name: Package Linux binary
+      - name: Package Linux binary and desktop icon bundle
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          mkdir -p dist
+          set -euo pipefail
+          mkdir -p dist dist/linux-pkg
           cp app/target/release/syllabary "dist/${{ matrix.artifact }}"
           chmod +x "dist/${{ matrix.artifact }}"
+
+          # Bundle executable + 256x256 app icon + XDG desktop entry for install.sh & manual installs
+          cp app/target/release/syllabary dist/linux-pkg/syllabary
+          chmod +x dist/linux-pkg/syllabary
+          cp app/assets/icons/syllabary_256.png dist/linux-pkg/syllabary.png
+          cp app/assets/icons/syllabary.desktop dist/linux-pkg/syllabary.desktop
+          cp LICENSE dist/linux-pkg/LICENSE
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist/linux-pkg .
+          tar -tzf "dist/${{ matrix.artifact }}.tar.gz"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+      - name: Upload Linux desktop bundle (.tar.gz with icon)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}.tar.gz
+          path: dist/${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
 
   build-macos:

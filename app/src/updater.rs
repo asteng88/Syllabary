@@ -137,7 +137,17 @@ pub fn find_executable_asset(
         };
         let low = name.to_ascii_lowercase();
         let ext_ok = if ext.is_empty() {
-            low.contains(os_hint) && !low.ends_with(".exe") && !low.ends_with(".dmg")
+            low.contains(os_hint)
+                && !low.ends_with(".exe")
+                && !low.ends_with(".dmg")
+                && !low.ends_with(".tar.gz")
+                && !low.ends_with(".tgz")
+                && !low.ends_with(".tar.xz")
+                && !low.ends_with(".tar.zst")
+                && !low.ends_with(".zip")
+                && !low.ends_with(".sha256")
+                && !low.ends_with(".png")
+                && !low.ends_with(".txt")
         } else {
             low.ends_with(ext)
         };
@@ -509,5 +519,38 @@ mod tests {
             assert_eq!(info.asset_sha256.as_deref(), Some(digest.as_str()));
             assert_eq!(info.asset_size, 30_000_000);
         }
+    }
+
+    #[test]
+    fn linux_updater_picks_raw_binary_over_tarball() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "syllabary-linux-x86_64.tar.gz",
+                "browser_download_url": "https://github.com/asteng88/Syllabary/releases/download/v0.4.2/syllabary-linux-x86_64.tar.gz",
+                "size": 12_000_000
+            }),
+            serde_json::json!({
+                "name": "syllabary-linux-x86_64",
+                "browser_download_url": "https://github.com/asteng88/Syllabary/releases/download/v0.4.2/syllabary-linux-x86_64",
+                "size": 24_000_000
+            }),
+            serde_json::json!({
+                "name": "syllabary-windows-x86_64.exe",
+                "browser_download_url": "https://github.com/asteng88/Syllabary/releases/download/v0.4.2/syllabary-windows-x86_64.exe",
+                "size": 25_000_000
+            }),
+            serde_json::json!({
+                "name": "syllabary-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/asteng88/Syllabary/releases/download/v0.4.2/syllabary-macos-arm64.dmg",
+                "size": 22_000_000
+            }),
+        ];
+        let (name, _, _) = find_executable_asset(&assets);
+        #[cfg(target_os = "linux")]
+        assert_eq!(name.as_deref(), Some("syllabary-linux-x86_64"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(name.as_deref(), Some("syllabary-windows-x86_64.exe"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(name.as_deref(), Some("syllabary-macos-arm64.dmg"));
     }
 }

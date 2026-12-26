@@ -240,6 +240,18 @@ pub fn apply_default_associations(extensions: &[String]) -> Result<ApplyResult, 
     std::fs::write(&desktop_path, desktop_content)
         .map_err(|e| format!("Could not write {}: {e}", desktop_path.display()))?;
 
+    // Install embedded 256x256 app icon into XDG hicolor theme so `Icon=syllabary` always resolves
+    let hicolor = data_dir.join("icons").join("hicolor");
+    let icon_dir = hicolor.join("256x256").join("apps");
+    if std::fs::create_dir_all(&icon_dir).is_ok() {
+        const ICON_PNG: &[u8] = include_bytes!("../assets/icons/syllabary_256.png");
+        let _ = std::fs::write(icon_dir.join("syllabary.png"), ICON_PNG);
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t", "-q"])
+            .arg(&hicolor)
+            .status();
+    }
+
     let mime_pkgs = data_dir.join("mime").join("packages");
     if std::fs::create_dir_all(&mime_pkgs).is_ok() {
         let mime_xml = r#"<?xml version="1.0" encoding="UTF-8"?>

@@ -2,6 +2,18 @@
 
 All notable changes to **Syllabary** are documented in this file.
 
+## [0.4.2] - 2026-12-26
+
+### Added
+- **Linux Desktop Icon Bundle (`syllabary-linux-x86_64.tar.gz`) in GitHub Releases:** The Linux release workflow now publishes `syllabary-linux-x86_64.tar.gz` containing the `syllabary` executable, the 256×256 `syllabary.png` app icon, `syllabary.desktop`, and `LICENSE` alongside the standalone `syllabary-linux-x86_64` ELF binary (`.github/workflows/release.yml`).
+- **EZInstall Linux Icon & Desktop Integration:** EZInstall (`releases/install.sh`) now automatically selects `syllabary-linux-x86_64.tar.gz`, installs `syllabary.png` into `~/.local/share/icons/hicolor/256x256/apps/io.github.asteng88.syllabary.png`, registers the XDG `.desktop` entry with the official app icon, and refreshes desktop/icon caches. Regenerated `releases/install.sh` and `releases/install.ps1` with the branded Syllabary icon.
+
+### Fixed
+- **Wayland / Linux Dock Icon Binding:** Set `.with_app_id("syllabary")` on the window viewport (`app/src/main.rs`) and embedded automatic `hicolor/256x256/apps/syllabary.png` icon installation into Linux file-association registration (`app/src/file_assoc.rs`) so both EZInstall and standalone Linux installs show the crisp Syllabary icon in docks, launchers, and Alt-Tab switchers.
+- **Linux Auto-Updater & Arch Package Asset Filtering:** Updated `updater::find_executable_asset` on Linux to skip `.tar.gz`/archive/checksum assets and select the raw `syllabary-linux-x86_64` binary cleanly (`app/src/updater.rs`), and pinned `.github/workflows/arch-package.yml` to `--pattern 'syllabary-linux-x86_64'`.
+
+---
+
 ## [0.4.1] - 2026-12-24
 
 ### Added
