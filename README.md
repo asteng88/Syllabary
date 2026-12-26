@@ -94,60 +94,31 @@ Download the installer for your OS from the [**Latest GitHub Release**](https://
   * Installs the official icon and registers Syllabary in **Applications → Office**
   * Optional trusted Desktop shortcut and `xdg-mime` default file associations
 
-### Option 2: Omarchy / Arch Linux (`pacman`)
+### Option 2: ezinstall
+<!-- ezinstall:start -->
+## Install
 
-Download **`syllabary-<version>-1-x86_64.pkg.tar.zst`** (and optional `.sha256`) from [**Latest GitHub Release**](https://github.com/asteng88/Syllabary/releases/latest) and install with `pacman`:
-
-```bash
-sha256sum -c syllabary-0.2.8-1-x86_64.pkg.tar.zst.sha256
-sudo pacman -U syllabary-0.2.8-1-x86_64.pkg.tar.zst
-```
-* Installs `/usr/bin/syllabary`, all **17 bundled open-source fonts** (`/usr/share/syllabary/fonts`), multi-size hicolor launcher icons, XDG `.desktop` entry, and `.wpx`/`.gdoc` MIME definitions.
-* Optional packages for offline spellcheck & printing: `sudo pacman -S hunspell-en_us cups xdg-utils`.
-
-### Option 3: Standalone Binary
-
-Download `syllabary.exe` (Windows) or `syllabary-linux` (Linux / Fedora x86_64) directly from [**Releases**](https://github.com/asteng88/Syllabary/releases/latest).
-
-On Linux / Fedora:
-```bash
-mkdir -p ~/.local/bin
-cp ~/Downloads/syllabary-linux ~/.local/bin/syllabary
-chmod +x ~/.local/bin/syllabary
-~/.local/bin/syllabary
+**Linux & macOS:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh
 ```
 
----
-
-## Building from Source
-
-### Windows
+**Windows (PowerShell):**
 ```powershell
-cd app
-cargo run --release
+irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
 ```
 
-### Linux (Fedora)
-```bash
-# Install build & runtime dependencies
-sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel \
-  libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
-  mesa-libGL-devel fontconfig-devel gtk3-devel dbus-devel \
-  cups xdg-utils hunspell-en-US
+### Uninstall
 
-# Build & run Syllabary
-cd app
-cargo run --release
-```
-
-### Building the Cross-Platform Installer
-```bash
-cd installer
-cargo build --release
-```
-
----
-
+- **Windows:** Settings › Apps › Installed apps › **syllabary**, or:
+  ```powershell
+  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
+  ```
+- **Linux & macOS:**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh -s -- --uninstall
+  ```
+<!-- ezinstall:end -->
 ## Repository Layout
 
 ```text
@@ -185,27 +156,4 @@ Crafted with care by **[asteng88](https://github.com/asteng88)** — **[station8
 
 </div>
 
-<!-- ezinstall:start -->
-## Install
 
-**Linux & macOS:**
-```sh
-curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh
-```
-
-**Windows (PowerShell):**
-```powershell
-irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
-```
-
-### Uninstall
-
-- **Windows:** Settings › Apps › Installed apps › **syllabary**, or:
-  ```powershell
-  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
-  ```
-- **Linux & macOS:**
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh -s -- --uninstall
-  ```
-<!-- ezinstall:end -->
