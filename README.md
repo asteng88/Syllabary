@@ -100,23 +100,23 @@ Download the installer for your OS from the [**Latest GitHub Release**](https://
 
 **Linux & macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
+irm https://raw.githubusercontent.com/asteng88/Syllabary/master/install.ps1 | iex
 ```
 
 ### Uninstall
 
 - **Windows:** Settings › Apps › Installed apps › **syllabary**, or:
   ```powershell
-  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.ps1 | iex
+  $env:SYLLABARY_UNINSTALL = '1'; irm https://raw.githubusercontent.com/asteng88/Syllabary/master/install.ps1 | iex
   ```
 - **Linux & macOS:**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/releases/install.sh | sh -s -- --uninstall
+  curl -fsSL https://raw.githubusercontent.com/asteng88/Syllabary/master/install.sh | sh -s -- --uninstall
   ```
 <!-- ezinstall:end -->
 ## Repository Layout
@@ -155,5 +155,3 @@ Released under the **[MIT License](LICENSE)**.
 Crafted with care by **[asteng88](https://github.com/asteng88)** — **[station88retro.com](https://station88retro.com)**
 
 </div>
-
-
