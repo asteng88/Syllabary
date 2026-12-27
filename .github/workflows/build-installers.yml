@@ -1,0 +1,278 @@
+name: Build & Release Native Installers (Syllabary)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Inno Setup & Portable Zip
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Read application version
+        id: version
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim().TrimStart('v', 'V')
+          echo "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path app/Cargo.toml
+
+      - name: Stage portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\Syllabary, release-artifacts | Out-Null
+          Copy-Item "app\target\release\syllabary.exe" "dist\Syllabary\Syllabary.exe" -Force
+          Copy-Item "LICENSE", "README.md" "dist\Syllabary\" -Force
+          $ver = "${{ steps.version.outputs.version }}"
+          Compress-Archive -Path "dist\Syllabary\*" -DestinationPath "release-artifacts\Syllabary-$ver-windows-x64-portable.zip" -Force
+
+      - name: Compile Inno Setup installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = "${{ steps.version.outputs.version }}"
+          & $iscc "/DAppVersion=$ver" "packaging\windows\syllabary.iss"
+          Get-ChildItem release-artifacts
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: syllabary-installers-windows-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Read application version
+        id: version
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION | sed 's/^[vV]//')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path app/Cargo.toml
+
+      - name: Assemble Syllabary.app and DMG installer
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          APP="dist/Syllabary.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" release-artifacts
+          cp app/target/release/syllabary "$APP/Contents/MacOS/Syllabary"
+          chmod +x "$APP/Contents/MacOS/Syllabary"
+          cp app/assets/icons/syllabary.icns "$APP/Contents/Resources/syllabary.icns"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>Syllabary</string>
+            <key>CFBundleIdentifier</key><string>com.station88retro.syllabary</string>
+            <key>CFBundleName</key><string>Syllabary</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleIconFile</key><string>syllabary.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP" || true
+          STAGE="$(mktemp -d)"
+          cp -R "$APP" "$STAGE/Syllabary.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Syllabary ${VER}" -srcfolder "$STAGE" -ov -format UDZO \
+            "release-artifacts/Syllabary-${VER}-macos-${ARCH}.dmg"
+          ls -lh release-artifacts
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: syllabary-installers-macos-${{ matrix.arch }}
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux AppImage, DEB & RPM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libgtk-3-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libssl-dev libgl1-mesa-dev rpm desktop-file-utils curl
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Read application version
+        id: version
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION | sed 's/^[vV]//')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path app/Cargo.toml
+
+      - name: Build AppImage, DEB, and RPM packages
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          mkdir -p release-artifacts
+          DESKTOP="app/assets/icons/syllabary.desktop"
+          ICON256="app/assets/icons/syllabary_256.png"
+
+          # 1. AppImage
+          curl -fSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          APPDIR="$(mktemp -d)/Syllabary.AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          install -m 0755 app/target/release/syllabary "$APPDIR/usr/bin/syllabary"
+          cp "$DESKTOP" "$APPDIR/syllabary.desktop"
+          cp "$DESKTOP" "$APPDIR/usr/share/applications/syllabary.desktop"
+          cp "$ICON256" "$APPDIR/syllabary.png"
+          cp "$ICON256" "$APPDIR/.DirIcon"
+          cp "$ICON256" "$APPDIR/usr/share/icons/hicolor/256x256/apps/syllabary.png"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "$HERE/usr/bin/syllabary" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 /tmp/appimagetool "$APPDIR" "release-artifacts/Syllabary-${VER}-linux-x86_64.AppImage"
+
+          # 2. DEB
+          DEB_ROOT="$(mktemp -d)/syllabary_${VER}_amd64"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" \
+                   "$DEB_ROOT/usr/share/doc/syllabary" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
+          install -m 0755 app/target/release/syllabary "$DEB_ROOT/usr/bin/syllabary"
+          cp "$DESKTOP" "$DEB_ROOT/usr/share/applications/syllabary.desktop"
+          cp "$ICON256" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/syllabary.png"
+          cp LICENSE "$DEB_ROOT/usr/share/doc/syllabary/copyright"
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: syllabary
+          Version: ${VER}
+          Section: editors
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0t64 | libgtk-3-0, libgl1, libxkbcommon0, hicolor-icon-theme
+          Maintainer: asteng88 <asteng88@msn.com>
+          Homepage: https://github.com/asteng88/Syllabary
+          Description: Fast, 100% offline desktop word processor and PDF/DOCX/ODT studio
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "release-artifacts/syllabary_${VER}_amd64.deb"
+
+          # 3. RPM
+          TOPDIR="$(mktemp -d)/rpmbuild"
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "$TOPDIR/SPECS/syllabary.spec" <<EOF
+          %global debug_package %{nil}
+          %global _build_id_links none
+          %global __brp_strip %{nil}
+          AutoReqProv: no
+          Name: syllabary
+          Version: ${VER}
+          Release: 1
+          Summary: Fast, 100% offline desktop word processor and PDF/DOCX/ODT studio
+          License: MIT
+          URL: https://github.com/asteng88/Syllabary
+          %description
+          Fast, standalone, 100% offline desktop word processor and PDF/DOCX/ODT studio built in Rust.
+          %install
+          install -D -m 0755 "${PWD}/app/target/release/syllabary" %{buildroot}%{_bindir}/syllabary
+          install -D -m 0644 "${PWD}/${DESKTOP}" %{buildroot}%{_datadir}/applications/syllabary.desktop
+          install -D -m 0644 "${PWD}/${ICON256}" %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/syllabary.png
+          install -D -m 0644 "${PWD}/LICENSE" %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
+          %files
+          %{_bindir}/syllabary
+          %{_datadir}/applications/syllabary.desktop
+          %{_datadir}/icons/hicolor/256x256/apps/syllabary.png
+          %{_datadir}/licenses/%{name}/LICENSE
+          EOF
+          rpmbuild -bb --define "_topdir ${TOPDIR}" --target x86_64 "$TOPDIR/SPECS/syllabary.spec"
+          cp "$(find "$TOPDIR/RPMS" -name '*.rpm' | head -n1)" "release-artifacts/syllabary-${VER}-1.x86_64.rpm"
+          ls -lh release-artifacts
+
+      - name: Upload Linux installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: syllabary-installers-linux-x86_64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-installers:
+    name: Attach Native Installers to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-installers
+          merge-multiple: true
+
+      - name: Generate installer SHA256 checksums
+        working-directory: dist-installers
+        run: |
+          sha256sum * > SHA256SUMS-installers.txt
+          cat SHA256SUMS-installers.txt
+
+      - name: Upload native installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-installers/*
