@@ -295,17 +295,43 @@ impl CloseFlow {
     }
 }
 
+/// Fallback reflowable document used when `hayro` can render a PDF cleanly in Exact PDF view
+/// even if `pdf_import` hits an unusual layout/stream construct.
+fn fallback_pdf_doc(dims: &[(f32, f32)]) -> Document {
+    let mut d = doc::from_plain("This PDF is displayed in Exact PDF view.");
+    if let Some(&(pw, ph)) = dims.first() {
+        let w_in = (pw.abs().max(72.0) / 72.0 * 100.0).round() / 100.0;
+        let h_in = (ph.abs().max(72.0) / 72.0 * 100.0).round() / 100.0;
+        d.page = PageSetup {
+            width: w_in,
+            height: h_in,
+            ..PageSetup::default()
+        };
+    }
+    d
+}
+
+/// Prepared PDF view payload sent from the background document loader thread.
+pub type PreparedPdfView = (
+    Arc<Vec<u8>>,
+    Option<Arc<hayro::hayro_syntax::Pdf>>,
+    String,
+    Vec<(f32, f32)>,
+    Vec<crate::pdf_import::PdfTextBlock>,
+);
+
 /// Background document-loading result delivered back to the UI thread.
 pub struct LoadedDocument {
     pub path: PathBuf,
     pub ext: String,
     pub doc: Document,
-    pub pdf_view: Option<(Arc<Vec<u8>>, Vec<(f32, f32)>, Vec<crate::pdf_import::PdfTextBlock>)>,
+    pub pdf_view: Option<PreparedPdfView>,
 }
 
 /// Progress or completion message sent by the background document loader thread.
 pub enum DocLoadMsg {
     Progress { frac: f32, status: String },
+    PasswordRequired { path: PathBuf, wrong_password: bool },
     Done(Result<LoadedDocument, String>),
 }
 
@@ -666,6 +692,7 @@ impl App {
             }
         };
         let text = doc::decode_text(&bytes);
+        let mut pdf_view_override: Option<PreparedPdfView> = None;
         let doc = match ext.as_str() {
             "wpx" => match doc::from_json(&text) {
                 Ok(d) => d,
@@ -698,13 +725,40 @@ impl App {
                     return;
                 }
             },
-            "pdf" => match crate::pdf_import::read(&bytes) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.toast(format!("Couldn't read that PDF file: {e}"));
-                    return;
+            "pdf" => {
+                let arc = Arc::new(bytes.clone());
+                match crate::pdf::hayro_open_pdf(arc.clone(), "") {
+                    Ok(hpdf) => {
+                        let dims = crate::pdf::hayro_pdf_dims(&hpdf);
+                        if dims.is_empty() {
+                            self.toast("Couldn't read that PDF file: This PDF has no pages.".into());
+                            return;
+                        }
+                        let doc = crate::pdf_import::read(&bytes)
+                            .unwrap_or_else(|_| fallback_pdf_doc(&dims));
+                        let blocks = crate::pdf_import::extract_editable_blocks(&arc).unwrap_or_default();
+                        pdf_view_override = Some((arc, Some(hpdf), String::new(), dims, blocks));
+                        doc
+                    }
+                    Err(hayro::hayro_syntax::LoadPdfError::Decryption(
+                        hayro::hayro_syntax::DecryptionError::PasswordProtected,
+                    )) => {
+                        self.dialog = Dialog::PdfPassword {
+                            path: path.to_path_buf(),
+                            password: String::new(),
+                            error: None,
+                        };
+                        return;
+                    }
+                    Err(_) => match crate::pdf_import::read(&bytes) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.toast(format!("Couldn't read that PDF file: {e}"));
+                            return;
+                        }
+                    },
                 }
-            },
+            }
             "doc" => match crate::doc_legacy::read(&bytes) {
                 Ok(d) => d,
                 Err(e) => {
@@ -726,7 +780,9 @@ impl App {
             path.file_name().map_or_else(|| "Document".into(), |n| n.to_string_lossy().to_string()),
             doc,
         );
-        if ext == "pdf" {
+        if let Some((arc, hpdf, pw, dims, blocks)) = pdf_view_override {
+            t.attach_prepared_pdf_view_with_loaded(arc, hpdf, pw, dims, blocks);
+        } else if ext == "pdf" {
             t.attach_pdf_exact_view(bytes);
         }
         self.next_id += 1;
@@ -741,6 +797,11 @@ impl App {
     /// Opens a document on a background thread with live progress reporting so large files
     /// (especially multi-page PDFs) never freeze the UI or trigger OS "(Not Responding)" warnings.
     pub fn open_path_async(&mut self, path: &Path) {
+        self.open_path_async_with_password(path, String::new());
+    }
+
+    /// Same as `open_path_async`, passing an optional password for encrypted PDF documents.
+    pub fn open_path_async_with_password(&mut self, path: &Path, password: String) {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -783,38 +844,62 @@ impl App {
 
             send_prog(0.03, &status_for_thread);
 
+            let mut need_password = false;
+            let wrong_password = !password.is_empty();
             let res = (|| -> Result<LoadedDocument, String> {
                 let bytes = std::fs::read(&path_buf)
                     .map_err(|e| format!("Couldn't open {}: {e}", path_buf.display()))?;
 
                 let (doc, pdf_view) = match ext_clone.as_str() {
                     "pdf" => {
-                        let doc = crate::pdf_import::read_with_progress(&bytes, &mut |f, s| {
-                            // First pass maps 0.05..0.58 of total bar
-                            send_prog(0.05 + f * 0.53, s);
-                        })
-                        .map_err(|e| format!("Couldn't read that PDF file: {e}"))?;
-
                         let arc = Arc::new(bytes);
-                        send_prog(0.60, "Preparing PDF page renderer…");
-                        let pdf_view = if let Some(dims) = crate::pdf::hayro_pdf_info(arc.clone()) {
-                            if !dims.is_empty() {
-                                let blocks = crate::pdf_import::extract_editable_blocks_with_progress(
+                        send_prog(0.05, "Opening PDF document…");
+                        match crate::pdf::hayro_open_pdf(arc.clone(), &password) {
+                            Ok(hpdf) => {
+                                let dims = crate::pdf::hayro_pdf_dims(&hpdf);
+                                if dims.is_empty() {
+                                    return Err("Couldn't read that PDF file: This PDF has no pages.".into());
+                                }
+                                let doc = crate::pdf_import::read_with_password_and_progress(
                                     &arc,
+                                    &password,
+                                    &mut |f, s| {
+                                        // First pass maps 0.08..0.58 of total bar
+                                        send_prog(0.08 + f * 0.50, s);
+                                    },
+                                )
+                                .unwrap_or_else(|_| fallback_pdf_doc(&dims));
+
+                                send_prog(0.60, "Preparing PDF page renderer…");
+                                let blocks = crate::pdf_import::extract_editable_blocks_with_password_and_progress(
+                                    &arc,
+                                    &password,
                                     &mut |f, s| {
                                         // Second pass maps 0.62..0.96 of total bar
                                         send_prog(0.62 + f * 0.34, s);
                                     },
                                 )
                                 .unwrap_or_default();
-                                Some((arc, dims, blocks))
-                            } else {
-                                None
+                                (doc, Some((arc, Some(hpdf), password, dims, blocks)))
                             }
-                        } else {
-                            None
-                        };
-                        (doc, pdf_view)
+                            Err(hayro::hayro_syntax::LoadPdfError::Decryption(
+                                hayro::hayro_syntax::DecryptionError::PasswordProtected,
+                            )) => {
+                                need_password = true;
+                                return Err(crate::pdf_import::PDF_PASSWORD_REQUIRED_ERR.into());
+                            }
+                            Err(_) => {
+                                let doc = crate::pdf_import::read_with_password_and_progress(
+                                    &arc,
+                                    &password,
+                                    &mut |f, s| {
+                                        send_prog(0.08 + f * 0.85, s);
+                                    },
+                                )
+                                .map_err(|e| format!("Couldn't read that PDF file: {e}"))?;
+                                (doc, None)
+                            }
+                        }
                     }
                     "docx" => {
                         send_prog(0.30, "Parsing Word document (.docx)…");
@@ -867,14 +952,21 @@ impl App {
 
                 send_prog(0.98, "Opening document…");
                 Ok(LoadedDocument {
-                    path: path_buf,
+                    path: path_buf.clone(),
                     ext: ext_clone,
                     doc,
                     pdf_view,
                 })
             })();
 
-            let _ = tx.send(DocLoadMsg::Done(res));
+            if need_password {
+                let _ = tx.send(DocLoadMsg::PasswordRequired {
+                    path: path_buf,
+                    wrong_password,
+                });
+            } else {
+                let _ = tx.send(DocLoadMsg::Done(res));
+            }
             ctx.request_repaint();
         });
 
@@ -892,6 +984,7 @@ impl App {
     /// Polls the background document loader each frame and opens the tab once ready.
     fn poll_doc_load(&mut self, ctx: &egui::Context) {
         let mut finished: Option<Result<LoadedDocument, String>> = None;
+        let mut password_prompt: Option<(PathBuf, bool)> = None;
         if let Some(job) = self.doc_load.as_mut() {
             while let Ok(msg) = job.rx.try_recv() {
                 match msg {
@@ -899,16 +992,30 @@ impl App {
                         job.progress = frac;
                         job.status = status;
                     }
+                    DocLoadMsg::PasswordRequired { path, wrong_password } => {
+                        password_prompt = Some((path, wrong_password));
+                        break;
+                    }
                     DocLoadMsg::Done(res) => {
                         finished = Some(res);
                         break;
                     }
                 }
             }
-            if finished.is_none() {
+            if finished.is_none() && password_prompt.is_none() {
                 // Keep repainting smoothly so the spinner & progress bar animate
                 ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
+        }
+
+        if let Some((path, wrong_password)) = password_prompt {
+            self.doc_load = None;
+            self.dialog = Dialog::PdfPassword {
+                path,
+                password: String::new(),
+                error: wrong_password.then(|| "Incorrect password. Please try again.".into()),
+            };
+            return;
         }
 
         if let Some(res) = finished {
@@ -931,8 +1038,8 @@ impl App {
                         loaded.doc,
                     );
                     t.doc.smart_justify = self.cfg.smart_justify;
-                    if let Some((bytes, dims, blocks)) = loaded.pdf_view {
-                        t.attach_prepared_pdf_view(bytes, dims, blocks);
+                    if let Some((bytes, hpdf, pw, dims, blocks)) = loaded.pdf_view {
+                        t.attach_prepared_pdf_view_with_loaded(bytes, hpdf, pw, dims, blocks);
                     }
                     self.next_id += 1;
                     if matches!(
@@ -1109,8 +1216,9 @@ impl App {
             let exact_res = self.tabs[idx].pdf_view.as_ref().and_then(|pv| {
                 if pv.is_exact() {
                     if pv.has_edits() {
-                        Some(crate::pdf::export_organized_pdf(
+                        Some(crate::pdf::export_organized_pdf_with_passwords(
                             &pv.sources(),
+                            &pv.source_passwords(),
                             &pv.page_order,
                             &pv.blocks,
                             &pv.annotations,
@@ -1170,7 +1278,13 @@ impl App {
         };
         let bytes = if let Some(pv) = t.pdf_view.as_ref().filter(|pv| pv.is_exact()) {
             if pv.has_edits() {
-                match crate::pdf::export_organized_pdf(&pv.sources(), &pv.page_order, &pv.blocks, &pv.annotations) {
+                match crate::pdf::export_organized_pdf_with_passwords(
+                    &pv.sources(),
+                    &pv.source_passwords(),
+                    &pv.page_order,
+                    &pv.blocks,
+                    &pv.annotations,
+                ) {
                     Ok(b) => b,
                     Err(e) => {
                         self.toast(format!("Couldn't export PDF: {e}"));
@@ -1992,10 +2106,10 @@ impl App {
                                     annots.push(na);
                                 }
                             }
-                            Some((pv.sources(), pages, blocks, annots, t.name.clone()))
+                            Some((pv.sources(), pv.source_passwords(), pages, blocks, annots, t.name.clone()))
                         })
                     };
-                    if let Some((sources, pages, blocks, annots, name)) = extract_data {
+                    if let Some((sources, passwords, pages, blocks, annots, name)) = extract_data {
                         let base = name.split('.').next().unwrap_or("Document");
                         let n = pages.len();
                         if let Some(path) = rfd::FileDialog::new()
@@ -2003,7 +2117,7 @@ impl App {
                             .add_filter("PDF document", &["pdf"])
                             .save_file()
                         {
-                            match crate::pdf::export_organized_pdf(&sources, &pages, &blocks, &annots) {
+                            match crate::pdf::export_organized_pdf_with_passwords(&sources, &passwords, &pages, &blocks, &annots) {
                                 Ok(bytes) => match std::fs::write(&path, bytes) {
                                     Ok(()) => self.toast(format!("Extracted {n} page(s) to {}", path.display())),
                                     Err(e) => self.toast(format!("Couldn't write extracted PDF: {e}")),

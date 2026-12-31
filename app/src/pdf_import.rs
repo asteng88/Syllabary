@@ -18,15 +18,19 @@ use crate::doc::{
 #[derive(Clone, Debug)]
 enum Obj {
     Null,
-    Bool,
+    Bool(bool),
     Int(i64),
     Real(f64),
     Name(String),
     Str(Vec<u8>),
     Array(Vec<Obj>),
     Dict(BTreeMap<String, Obj>),
-    Stream { dict: BTreeMap<String, Obj>, data: Vec<u8> },
-    Ref(u32),
+    Stream {
+        dict: BTreeMap<String, Obj>,
+        data: Vec<u8>,
+        hayro_id: Option<(u32, i32)>,
+    },
+    Ref(u32, i32),
 }
 
 impl Obj {
@@ -138,11 +142,11 @@ impl<'a> Parser<'a> {
             b'/' => Ok(Obj::Name(self.read_name())),
             b't' if self.starts_with(b"true") => {
                 self.pos += 4;
-                Ok(Obj::Bool)
+                Ok(Obj::Bool(true))
             }
             b'f' if self.starts_with(b"false") => {
                 self.pos += 5;
-                Ok(Obj::Bool)
+                Ok(Obj::Bool(false))
             }
             b'n' if self.starts_with(b"null") => {
                 self.pos += 4;
@@ -167,7 +171,7 @@ impl<'a> Parser<'a> {
             self.skip_ws_and_comments();
             if self.pos < self.data.len() && self.data[self.pos].is_ascii_digit() {
                 let second = self.read_word();
-                if second.parse::<u16>().is_ok() {
+                if let Ok(gen_num) = second.parse::<u16>() {
                     self.skip_ws_and_comments();
                     if self.pos < self.data.len() && self.data[self.pos] == b'R' {
                         let next_is_delim = self
@@ -176,7 +180,7 @@ impl<'a> Parser<'a> {
                             .is_none_or(|&c| is_delim_or_ws(c));
                         if next_is_delim && n1 >= 0 {
                             self.pos += 1;
-                            return Obj::Ref(n1 as u32);
+                            return Obj::Ref(n1 as u32, gen_num as i32);
                         }
                     }
                 }
@@ -368,7 +372,11 @@ impl<'a> Parser<'a> {
                 if self.starts_with(b"endstream") {
                     self.pos += 9;
                 }
-                return Ok(Obj::Stream { dict, data: self.data[start..end].to_vec() });
+                return Ok(Obj::Stream {
+                    dict,
+                    data: self.data[start..end].to_vec(),
+                    hayro_id: None,
+                });
             }
         }
         self.pos = save;
@@ -402,7 +410,7 @@ fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 // ── Stream Filters & Predictors ─────────────────────────────────────────
 
-fn decode_stream(dict: &BTreeMap<String, Obj>, raw: &[u8], doc: &PdfDoc<'_>) -> Result<Vec<u8>, String> {
+fn stream_filters(doc: &PdfDoc<'_>, dict: &BTreeMap<String, Obj>) -> Vec<String> {
     let mut filters: Vec<String> = Vec::new();
     if let Some(f) = dict.get("Filter") {
         let resolved = doc.resolve(f);
@@ -416,9 +424,47 @@ fn decode_stream(dict: &BTreeMap<String, Obj>, raw: &[u8], doc: &PdfDoc<'_>) -> 
             }
         }
     }
+    filters
+}
+
+fn stream_has_image_filter(filters: &[String]) -> bool {
+    filters.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "DCTDecode"
+                | "DCT"
+                | "JPXDecode"
+                | "JBIG2Decode"
+                | "CCITTFaxDecode"
+                | "CCITTFax"
+                | "CCF"
+        )
+    })
+}
+
+fn decode_stream(
+    dict: &BTreeMap<String, Obj>,
+    raw: &[u8],
+    hayro_id: Option<(u32, i32)>,
+    doc: &PdfDoc<'_>,
+) -> Result<Vec<u8>, String> {
+    let filters = stream_filters(doc, dict);
+    if !stream_has_image_filter(&filters) {
+        if let (Some(hpdf), Some((num, gen_num))) = (&doc.hayro, hayro_id) {
+            if num > 0 {
+                let oid = hayro::hayro_syntax::object::ObjectIdentifier::new(num, gen_num);
+                if let Some(hstream) = hpdf.xref().get::<hayro::hayro_syntax::object::Stream<'_>>(oid) {
+                    if let Ok(decoded) = hstream.decoded_data() {
+                        return Ok(decoded.into_owned());
+                    }
+                }
+            }
+        }
+    }
     let mut cur = raw.to_vec();
     for (idx, f) in filters.iter().enumerate() {
         cur = match f.as_str() {
+            "Crypt" => cur,
             "FlateDecode" | "Fl" => {
                 let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(&cur)
                     .or_else(|_| miniz_oxide::inflate::decompress_to_vec(&cur))
@@ -609,6 +655,9 @@ fn decode_run_length(data: &[u8]) -> Vec<u8> {
 
 // ── PDF Document & XRef Resolution ──────────────────────────────────────
 
+/// Error message returned when a PDF requires a non-empty user password to open.
+pub const PDF_PASSWORD_REQUIRED_ERR: &str = "This PDF is password-protected.";
+
 #[derive(Clone, Copy)]
 enum XrefEntry {
     Offset(usize),
@@ -617,18 +666,124 @@ enum XrefEntry {
 
 struct PdfDoc<'a> {
     data: &'a [u8],
+    hayro: Option<hayro::hayro_syntax::Pdf>,
     xref: HashMap<u32, XrefEntry>,
-    cache: std::cell::RefCell<HashMap<u32, Obj>>,
+    cache: std::cell::RefCell<HashMap<(u32, i32), Obj>>,
     objstm_cache: std::cell::RefCell<HashMap<u32, Vec<(u32, Obj)>>>,
     trailer: BTreeMap<String, Obj>,
 }
 
+fn from_hayro_obj(obj: hayro::hayro_syntax::object::Object<'_>) -> Obj {
+    use hayro::hayro_syntax::object::{MaybeRef, Object as HObj};
+    match obj {
+        HObj::Null(_) => Obj::Null,
+        HObj::Boolean(b) => Obj::Bool(b),
+        HObj::Number(n) => {
+            let f = n.as_f64();
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                Obj::Int(n.as_i64())
+            } else {
+                Obj::Real(f)
+            }
+        }
+        HObj::Name(n) => Obj::Name(String::from_utf8_lossy(n.as_ref()).into_owned()),
+        HObj::String(s) => Obj::Str(s.as_bytes().to_vec()),
+        HObj::Array(a) => {
+            let items = a
+                .raw_iter()
+                .map(|item| match item {
+                    MaybeRef::Ref(r) => Obj::Ref(r.obj_number, r.gen_number),
+                    MaybeRef::NotRef(o) => from_hayro_obj(o),
+                })
+                .collect();
+            Obj::Array(items)
+        }
+        HObj::Dict(d) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in d.entries() {
+                let key = String::from_utf8_lossy(k.as_ref()).into_owned();
+                let val = match v {
+                    MaybeRef::Ref(r) => Obj::Ref(r.obj_number, r.gen_number),
+                    MaybeRef::NotRef(o) => from_hayro_obj(o),
+                };
+                map.insert(key, val);
+            }
+            Obj::Dict(map)
+        }
+        HObj::Stream(s) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in s.dict().entries() {
+                let key = String::from_utf8_lossy(k.as_ref()).into_owned();
+                let val = match v {
+                    MaybeRef::Ref(r) => Obj::Ref(r.obj_number, r.gen_number),
+                    MaybeRef::NotRef(o) => from_hayro_obj(o),
+                };
+                map.insert(key, val);
+            }
+            let oid = s.obj_id();
+            let hayro_id = (oid.obj_number > 0).then_some((oid.obj_number, oid.gen_number));
+            Obj::Stream {
+                dict: map,
+                data: s.raw_data().into_owned(),
+                hayro_id,
+            }
+        }
+    }
+}
+
 impl<'a> PdfDoc<'a> {
-    fn open(data: &'a [u8]) -> Result<Self, String> {
-        let head = &data[..data.len().min(1024)];
+    fn open_with_password(data: &'a [u8], password: &str) -> Result<Self, String> {
+        let head = &data[..data.len().min(2048)];
         if find_bytes(head, b"%PDF-").is_none() {
             return Err("This file doesn't have a PDF header.".into());
         }
+
+        // Prefer hayro-syntax: handles RC4/AES encryption (including empty user password),
+        // xref repair, object streams, LZW/JBIG2/CCITT/JPX streams, and PDF 1.0–2.0 syntax.
+        match hayro::hayro_syntax::Pdf::new_with_password(std::sync::Arc::new(data.to_vec()), password) {
+            Ok(hpdf) => {
+                let mut trailer = BTreeMap::new();
+                let root_id = hpdf.xref().root_id();
+                trailer.insert("Root".into(), Obj::Ref(root_id.obj_number, root_id.gen_number));
+                let meta = hpdf.metadata();
+                let mut info = BTreeMap::new();
+                if let Some(ref b) = meta.title {
+                    info.insert("Title".into(), Obj::Str(b.to_vec()));
+                }
+                if let Some(ref b) = meta.author {
+                    info.insert("Author".into(), Obj::Str(b.to_vec()));
+                }
+                if let Some(ref b) = meta.subject {
+                    info.insert("Subject".into(), Obj::Str(b.to_vec()));
+                }
+                if let Some(ref b) = meta.producer {
+                    info.insert("Producer".into(), Obj::Str(b.to_vec()));
+                }
+                if !info.is_empty() {
+                    trailer.insert("Info".into(), Obj::Dict(info));
+                }
+                return Ok(Self {
+                    data,
+                    hayro: Some(hpdf),
+                    xref: HashMap::new(),
+                    cache: std::cell::RefCell::new(HashMap::new()),
+                    objstm_cache: std::cell::RefCell::new(HashMap::new()),
+                    trailer,
+                });
+            }
+            Err(hayro::hayro_syntax::LoadPdfError::Decryption(
+                hayro::hayro_syntax::DecryptionError::PasswordProtected,
+            )) => {
+                return Err(PDF_PASSWORD_REQUIRED_ERR.into());
+            }
+            Err(hayro::hayro_syntax::LoadPdfError::Decryption(other)) => {
+                return Err(format!("Couldn't decrypt this PDF ({other:?})."));
+            }
+            Err(hayro::hayro_syntax::LoadPdfError::Invalid) => {
+                // Fall back to the manual parser for unusual/synthetic PDFs.
+            }
+        }
+
         let tail_start = data.len().saturating_sub(2048);
         let tail = &data[tail_start..];
         let sx_rel = rfind_bytes(tail, b"startxref").ok_or("Missing PDF startxref marker.")?;
@@ -640,6 +795,7 @@ impl<'a> PdfDoc<'a> {
 
         let mut doc = Self {
             data,
+            hayro: None,
             xref: HashMap::new(),
             cache: std::cell::RefCell::new(HashMap::new()),
             objstm_cache: std::cell::RefCell::new(HashMap::new()),
@@ -712,7 +868,7 @@ impl<'a> PdfDoc<'a> {
                 let _gen = p.read_word();
                 let _kw = p.read_word();
                 let obj = p.read_obj()?;
-                let Obj::Stream { dict, data } = obj else {
+                let Obj::Stream { dict, data, .. } = obj else {
                     return Err("Invalid PDF cross-reference table.".into());
                 };
                 for (k, v) in &dict {
@@ -758,7 +914,7 @@ impl<'a> PdfDoc<'a> {
     }
 
     fn parse_xref_stream(&mut self, dict: &BTreeMap<String, Obj>, raw: &[u8]) -> Result<(), String> {
-        let bytes = decode_stream(dict, raw, self)?;
+        let bytes = decode_stream(dict, raw, None, self)?;
         let w_arr = dict
             .get("W")
             .and_then(Obj::as_array)
@@ -817,34 +973,42 @@ impl<'a> PdfDoc<'a> {
         Ok(())
     }
 
-    fn get_obj(&self, num: u32) -> Obj {
-        if let Some(cached) = self.cache.borrow().get(&num) {
+    fn get_obj(&self, num: u32, gen_num: i32) -> Obj {
+        if let Some(cached) = self.cache.borrow().get(&(num, gen_num)) {
             return cached.clone();
         }
-        let obj = match self.xref.get(&num).copied() {
-            Some(XrefEntry::Offset(off)) => {
-                let mut p = Parser::new(self.data, off);
-                let n_ok = p.read_word().parse::<u32>() == Ok(num);
-                let _g = p.read_word();
-                let kw_ok = p.read_word() == "obj";
-                if n_ok && kw_ok {
-                    p.read_obj().unwrap_or(Obj::Null)
-                } else if let Some(repaired) = self.find_obj_body_offset(num, Some(off)) {
-                    Parser::new(self.data, repaired).read_obj().unwrap_or(Obj::Null)
-                } else {
-                    Obj::Null
+        let obj = if let Some(ref hpdf) = self.hayro {
+            let oid = hayro::hayro_syntax::object::ObjectIdentifier::new(num, gen_num);
+            hpdf.xref()
+                .get::<hayro::hayro_syntax::object::Object<'_>>(oid)
+                .map(from_hayro_obj)
+                .unwrap_or(Obj::Null)
+        } else {
+            match self.xref.get(&num).copied() {
+                Some(XrefEntry::Offset(off)) => {
+                    let mut p = Parser::new(self.data, off);
+                    let n_ok = p.read_word().parse::<u32>() == Ok(num);
+                    let _g = p.read_word();
+                    let kw_ok = p.read_word() == "obj";
+                    if n_ok && kw_ok {
+                        p.read_obj().unwrap_or(Obj::Null)
+                    } else if let Some(repaired) = self.find_obj_body_offset(num, Some(off)) {
+                        Parser::new(self.data, repaired).read_obj().unwrap_or(Obj::Null)
+                    } else {
+                        Obj::Null
+                    }
                 }
-            }
-            Some(XrefEntry::Compressed { stm_num, index }) => self.get_compressed_obj(stm_num, index),
-            None => {
-                if let Some(repaired) = self.find_obj_body_offset(num, None) {
-                    Parser::new(self.data, repaired).read_obj().unwrap_or(Obj::Null)
-                } else {
-                    Obj::Null
+                Some(XrefEntry::Compressed { stm_num, index }) => self.get_compressed_obj(stm_num, index),
+                None => {
+                    if let Some(repaired) = self.find_obj_body_offset(num, None) {
+                        Parser::new(self.data, repaired).read_obj().unwrap_or(Obj::Null)
+                    } else {
+                        Obj::Null
+                    }
                 }
             }
         };
-        self.cache.borrow_mut().insert(num, obj.clone());
+        self.cache.borrow_mut().insert((num, gen_num), obj.clone());
         obj
     }
 
@@ -884,11 +1048,11 @@ impl<'a> PdfDoc<'a> {
         if let Some(items) = self.objstm_cache.borrow().get(&stm_num) {
             return items.get(index).map_or(Obj::Null, |(_, o)| o.clone());
         }
-        let stm = self.get_obj(stm_num);
-        let Obj::Stream { dict, data } = stm else {
+        let stm = self.get_obj(stm_num, 0);
+        let Obj::Stream { dict, data, hayro_id } = stm else {
             return Obj::Null;
         };
-        let Ok(decoded) = decode_stream(&dict, &data, self) else {
+        let Ok(decoded) = decode_stream(&dict, &data, hayro_id, self) else {
             return Obj::Null;
         };
         let n = dict.get("N").and_then(Obj::as_int).unwrap_or(0).max(0) as usize;
@@ -914,8 +1078,8 @@ impl<'a> PdfDoc<'a> {
     fn resolve(&self, obj: &Obj) -> Obj {
         let mut cur = obj.clone();
         for _ in 0..16 {
-            if let Obj::Ref(n) = cur {
-                cur = self.get_obj(n);
+            if let Obj::Ref(n, g) = cur {
+                cur = self.get_obj(n, g);
             } else {
                 break;
             }
@@ -1304,8 +1468,13 @@ fn load_font(doc: &PdfDoc<'_>, font_obj: &Obj) -> PdfFont {
     }
 
     let mut to_unicode = HashMap::new();
-    if let Obj::Stream { dict: tu_dict, data: tu_raw } = doc.dict_get(dict, "ToUnicode") {
-        if let Ok(cmap_bytes) = decode_stream(&tu_dict, &tu_raw, doc) {
+    if let Obj::Stream {
+        dict: tu_dict,
+        data: tu_raw,
+        hayro_id: tu_hid,
+    } = doc.dict_get(dict, "ToUnicode")
+    {
+        if let Ok(cmap_bytes) = decode_stream(&tu_dict, &tu_raw, tu_hid, doc) {
             parse_to_unicode_cmap(&cmap_bytes, &mut to_unicode);
         }
     }
@@ -1865,15 +2034,24 @@ fn collect_pages(
 
     let mut contents = Vec::new();
     match doc.dict_get(dict, "Contents") {
-        Obj::Stream { dict: cd, data: cr } => {
-            if let Ok(dec) = decode_stream(&cd, &cr, doc) {
+        Obj::Stream {
+            dict: cd,
+            data: cr,
+            hayro_id: chid,
+        } => {
+            if let Ok(dec) = decode_stream(&cd, &cr, chid, doc) {
                 contents.extend_from_slice(&dec);
             }
         }
         Obj::Array(arr) => {
             for item in arr {
-                if let Obj::Stream { dict: cd, data: cr } = doc.resolve(&item) {
-                    if let Ok(dec) = decode_stream(&cd, &cr, doc) {
+                if let Obj::Stream {
+                    dict: cd,
+                    data: cr,
+                    hayro_id: chid,
+                } = doc.resolve(&item)
+                {
+                    if let Ok(dec) = decode_stream(&cd, &cr, chid, doc) {
                         contents.extend_from_slice(&dec);
                         contents.push(b'\n');
                     }
@@ -1948,6 +2126,8 @@ fn interpret_stream(
     vec_paths: &mut Vec<VecPath>,
     page_spans: &mut Vec<TextSpan>,
     page_imgs: &mut Vec<PlacedImage>,
+    extract_images: bool,
+    include_invisible_text: bool,
     depth: usize,
 ) {
     let mut fonts: HashMap<String, PdfFont> = HashMap::new();
@@ -2155,7 +2335,7 @@ fn interpret_stream(
                 }
                 let font = fonts.get(&gs.font_name);
                 let text = font.map_or_else(|| decode_pdf_text_string(&raw), |f| f.decode_bytes(&raw));
-                emit_text_span(page_idx, &gs, &mut tm, font, &raw, text, page_spans);
+                emit_text_span(page_idx, &gs, &mut tm, font, &raw, text, include_invisible_text, page_spans);
             }
             "TJ" => {
                 if let Some(CsTok::Array(items)) = stack.pop() {
@@ -2183,7 +2363,7 @@ fn interpret_stream(
                             _ => {}
                         }
                     }
-                    emit_text_span(page_idx, &gs, &mut tm, font, &raw_concat, combined, page_spans);
+                    emit_text_span(page_idx, &gs, &mut tm, font, &raw_concat, combined, include_invisible_text, page_spans);
                     if let Some(last) = page_spans.last_mut() {
                         last.width = (last.width + extra_kern_pts).max(0.0);
                     }
@@ -2520,26 +2700,33 @@ fn interpret_stream(
             "Do" => {
                 if let Some(CsTok::Name(xname)) = stack.pop() {
                     if let Some(xobj) = xobjects.get(&xname) {
-                        if let Obj::Stream { dict: xd, data: xr } = doc.resolve(xobj) {
+                        if let Obj::Stream {
+                            dict: xd,
+                            data: xr,
+                            hayro_id: xhid,
+                        } = doc.resolve(xobj)
+                        {
                             let subtype = doc.dict_get(&xd, "Subtype").as_name().unwrap_or("").to_string();
                             if subtype == "Image" {
-                                let (p00x, p00y) = mat_pt(gs.ctm, 0.0, 0.0);
-                                let (p10x, p10y) = mat_pt(gs.ctm, 1.0, 0.0);
-                                let (p01x, p01y) = mat_pt(gs.ctm, 0.0, 1.0);
-                                let (p11x, p11y) = mat_pt(gs.ctm, 1.0, 1.0);
-                                let min_x = p00x.min(p10x).min(p01x).min(p11x);
-                                let max_x = p00x.max(p10x).max(p01x).max(p11x);
-                                let min_y = p00y.min(p10y).min(p01y).min(p11y);
-                                let max_y = p00y.max(p10y).max(p01y).max(p11y);
-                                let iw = max_x - min_x;
-                                let ih = max_y - min_y;
-                                if iw > 2.0 && ih > 2.0 {
-                                    if let Some(img) = extract_image(doc, &xd, &xr, page_idx, min_x, min_y, iw, ih, gs.fill_rgb) {
-                                        page_imgs.push(img);
+                                if extract_images {
+                                    let (p00x, p00y) = mat_pt(gs.ctm, 0.0, 0.0);
+                                    let (p10x, p10y) = mat_pt(gs.ctm, 1.0, 0.0);
+                                    let (p01x, p01y) = mat_pt(gs.ctm, 0.0, 1.0);
+                                    let (p11x, p11y) = mat_pt(gs.ctm, 1.0, 1.0);
+                                    let min_x = p00x.min(p10x).min(p01x).min(p11x);
+                                    let max_x = p00x.max(p10x).max(p01x).max(p11x);
+                                    let min_y = p00y.min(p10y).min(p01y).min(p11y);
+                                    let max_y = p00y.max(p10y).max(p01y).max(p11y);
+                                    let iw = max_x - min_x;
+                                    let ih = max_y - min_y;
+                                    if iw > 2.0 && ih > 2.0 {
+                                        if let Some(img) = extract_image(doc, &xd, &xr, xhid, page_idx, min_x, min_y, iw, ih, gs.fill_rgb) {
+                                            page_imgs.push(img);
+                                        }
                                     }
                                 }
                             } else if subtype == "Form" && depth < 8 {
-                                if let Ok(form_bytes) = decode_stream(&xd, &xr, doc) {
+                                if let Ok(form_bytes) = decode_stream(&xd, &xr, xhid, doc) {
                                     let mut child_gs = gs.clone();
                                     if let Some(m_arr) = doc.dict_get(&xd, "Matrix").as_array() {
                                         if m_arr.len() >= 6 {
@@ -2568,6 +2755,8 @@ fn interpret_stream(
                                         vec_paths,
                                         page_spans,
                                         page_imgs,
+                                        extract_images,
+                                        include_invisible_text,
                                         depth + 1,
                                     );
                                 }
@@ -2582,11 +2771,14 @@ fn interpret_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn interpret_page(
     doc: &PdfDoc<'_>,
     page_idx: usize,
     page: &PageInfo,
     is_scribe_export: bool,
+    extract_images: bool,
+    include_invisible_text: bool,
     spans_out: &mut Vec<TextSpan>,
     images_out: &mut Vec<PlacedImage>,
     page_bg_out: &mut Option<[u8; 3]>,
@@ -2620,6 +2812,8 @@ fn interpret_page(
         &mut vec_paths,
         &mut page_spans,
         &mut page_imgs,
+        extract_images,
+        include_invisible_text,
         0,
     );
 
@@ -2724,6 +2918,7 @@ fn interpret_page(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_text_span(
     page: usize,
     gs: &GState,
@@ -2731,6 +2926,7 @@ fn emit_text_span(
     font: Option<&PdfFont>,
     raw_bytes: &[u8],
     text: String,
+    include_invisible_text: bool,
     out: &mut Vec<TextSpan>,
 ) {
     let combined = mat_mul(*tm, gs.ctm);
@@ -2750,7 +2946,7 @@ fn emit_text_span(
         (approx_str_thousandths(&text) / 1000.0) * eff_size * (gs.horiz_scale / 100.0)
     };
     tm[4] += adv_pts / ctm_scale;
-    if text.is_empty() || gs.render_mode == 3 {
+    if text.is_empty() || (gs.render_mode == 3 && !include_invisible_text) {
         return;
     }
     let (font_idx, mut bold, italic) = font.map_or((2, false, false), |f| (f.font_idx, f.bold, f.italic));
@@ -2775,17 +2971,10 @@ fn emit_text_span(
     });
 }
 
-fn stream_has_dct(doc: &PdfDoc<'_>, dict: &BTreeMap<String, Obj>) -> bool {
-    let f = doc.dict_get(dict, "Filter");
-    if let Some(name) = f.as_name() {
-        return name == "DCTDecode" || name == "DCT";
-    }
-    if let Some(arr) = f.as_array() {
-        return arr
-            .iter()
-            .any(|o| matches!(doc.resolve(o).as_name(), Some("DCTDecode" | "DCT")));
-    }
-    false
+fn stream_is_only_dct(filters: &[String]) -> bool {
+    let mut non_crypt = filters.iter().filter(|f| f.as_str() != "Crypt");
+    matches!(non_crypt.next().map(String::as_str), Some("DCTDecode" | "DCT"))
+        && non_crypt.next().is_none()
 }
 
 fn resolve_color_channels_and_palette(
@@ -2821,7 +3010,11 @@ fn resolve_color_channels_and_palette(
             let lookup_obj = doc.resolve(arr.get(3)?);
             let pal_bytes = match lookup_obj {
                 Obj::Str(b) => b,
-                Obj::Stream { dict, data } => decode_stream(&dict, &data, doc).ok()?,
+                Obj::Stream {
+                    dict,
+                    data,
+                    hayro_id,
+                } => decode_stream(&dict, &data, hayro_id, doc).ok()?,
                 _ => return None,
             };
             Some((1, Some((base_ch, pal_bytes))))
@@ -2865,11 +3058,30 @@ fn unpack_bits(data: &[u8], iw: u32, ih: u32, bpc: i64, comps: usize) -> Vec<u8>
     out
 }
 
+fn encode_placed_image(iw: u32, ih: u32, rgba: Vec<u8>, has_transparency: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if !has_transparency && (iw as u64) * (ih as u64) > 256 * 256 {
+        let mut rgb = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        enc.encode(&rgb, iw, ih, image::ExtendedColorType::Rgb8).ok()?;
+    } else {
+        let img_buf = image::RgbaImage::from_raw(iw, ih, rgba)?;
+        image::DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_image(
     doc: &PdfDoc<'_>,
     dict: &BTreeMap<String, Obj>,
     raw: &[u8],
+    hayro_id: Option<(u32, i32)>,
     page: usize,
     x: f32,
     y: f32,
@@ -2878,11 +3090,15 @@ fn extract_image(
     fill_rgb: [u8; 3],
 ) -> Option<PlacedImage> {
     let smask_alpha: Option<(u32, u32, Vec<u8>)> = match doc.dict_get(dict, "SMask") {
-        Obj::Stream { dict: sd, data: sr } => {
+        Obj::Stream {
+            dict: sd,
+            data: sr,
+            hayro_id: shid,
+        } => {
             let sw = doc.dict_get(&sd, "Width").as_int().unwrap_or(0) as u32;
             let sh = doc.dict_get(&sd, "Height").as_int().unwrap_or(0) as u32;
             let sbpc = doc.dict_get(&sd, "BitsPerComponent").as_int().unwrap_or(8);
-            decode_stream(&sd, &sr, doc)
+            decode_stream(&sd, &sr, shid, doc)
                 .ok()
                 .filter(|_| sw > 0 && sh > 0)
                 .map(|dec| (sw, sh, unpack_bits(&dec, sw, sh, sbpc, 1)))
@@ -2890,8 +3106,9 @@ fn extract_image(
         _ => None,
     };
 
-    if stream_has_dct(doc, dict) {
-        let jpeg_bytes = decode_stream(dict, raw, doc).ok()?;
+    let filters = stream_filters(doc, dict);
+    if stream_is_only_dct(&filters) {
+        let jpeg_bytes = raw.to_vec();
         if let Some((sw, sh, alpha)) = smask_alpha {
             let mut rgba_img = image::load_from_memory(&jpeg_bytes).ok()?.to_rgba8();
             let (iw, ih) = (rgba_img.width(), rgba_img.height());
@@ -2920,19 +3137,64 @@ fn extract_image(
         });
     }
 
-    let iw = doc.dict_get(dict, "Width").as_int()? as u32;
-    let ih = doc.dict_get(dict, "Height").as_int()? as u32;
+    let dict_iw = doc.dict_get(dict, "Width").as_int().unwrap_or(0).max(0) as u32;
+    let dict_ih = doc.dict_get(dict, "Height").as_int().unwrap_or(0).max(0) as u32;
+    let is_mask = matches!(doc.dict_get(dict, "ImageMask"), Obj::Bool(true));
+    let dict_bpc = doc
+        .dict_get(dict, "BitsPerComponent")
+        .as_int()
+        .unwrap_or(if is_mask { 1 } else { 8 });
+    let cs_obj = doc.dict_get(dict, "ColorSpace");
+    let cs_info = resolve_color_channels_and_palette(doc, &cs_obj);
+    let is_indexed = matches!(cs_info, Some((_, Some(_))));
+    let dict_num_components = cs_info.as_ref().map(|(c, _)| *c);
+
+    // Use hayro-syntax to decode JPXDecode, JBIG2Decode, CCITTFaxDecode, LZWDecode, and chained image streams.
+    let mut hayro_decoded_img: Option<(
+        Vec<u8>,
+        Option<hayro::hayro_syntax::object::stream::ImageData>,
+    )> = None;
+    if let (Some(hpdf), Some((num, gen_num))) = (&doc.hayro, hayro_id) {
+        if num > 0 {
+            let oid = hayro::hayro_syntax::object::ObjectIdentifier::new(num, gen_num);
+            if let Some(hstream) = hpdf.xref().get::<hayro::hayro_syntax::object::Stream<'_>>(oid) {
+                let params = hayro::hayro_syntax::object::stream::ImageDecodeParams {
+                    is_indexed,
+                    bpc: (1..=16).contains(&dict_bpc).then_some(dict_bpc as u8),
+                    num_components: dict_num_components,
+                    target_dimension: None,
+                    width: dict_iw,
+                    height: dict_ih,
+                };
+                if let Ok(fr) = hstream.decoded_image(&params) {
+                    hayro_decoded_img = Some((fr.data.into_owned(), fr.image_data));
+                }
+            }
+        }
+    }
+
+    let (decoded, img_meta) = if let Some((d, meta)) = hayro_decoded_img {
+        (d, meta)
+    } else {
+        (decode_stream(dict, raw, hayro_id, doc).ok()?, None)
+    };
+
+    let iw = img_meta
+        .as_ref()
+        .map_or(dict_iw, |m| if m.width > 0 { m.width } else { dict_iw });
+    let ih = img_meta
+        .as_ref()
+        .map_or(dict_ih, |m| if m.height > 0 { m.height } else { dict_ih });
     if iw == 0 || ih == 0 || iw > 8192 || ih > 8192 {
         return None;
     }
 
-    let is_mask = matches!(dict.get("ImageMask"), Some(Obj::Bool));
-    let bpc = doc.dict_get(dict, "BitsPerComponent").as_int().unwrap_or(if is_mask { 1 } else { 8 });
+    let bpc = img_meta
+        .as_ref()
+        .map_or(dict_bpc, |m| m.bits_per_component as i64);
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
-
-    let decoded = decode_stream(dict, raw, doc).ok()?;
 
     if is_mask && bpc == 1 && !dict.contains_key("ColorSpace") {
         let bits = unpack_bits(&decoded, iw, ih, 1, 1);
@@ -2952,8 +3214,20 @@ fn extract_image(
         return Some(PlacedImage { page, x, y, w, h, png_bytes, seamless: true });
     }
 
-    let cs_obj = doc.dict_get(dict, "ColorSpace");
-    let (channels, palette) = resolve_color_channels_and_palette(doc, &cs_obj)?;
+    let (channels, palette) = if is_indexed {
+        cs_info?
+    } else if let Some(cs) = img_meta.as_ref().and_then(|m| m.color_space) {
+        let ch = match cs {
+            hayro::hayro_syntax::object::stream::ImageColorSpace::Gray => 1,
+            hayro::hayro_syntax::object::stream::ImageColorSpace::Rgb => 3,
+            hayro::hayro_syntax::object::stream::ImageColorSpace::Cmyk => 4,
+            hayro::hayro_syntax::object::stream::ImageColorSpace::Unknown(n) => n,
+        };
+        (ch, None)
+    } else {
+        cs_info?
+    };
+
     let unpacked = unpack_bits(&decoded, iw, ih, bpc, channels as usize);
     let pixel_count = (iw as usize) * (ih as usize);
     if unpacked.len() < pixel_count * (channels as usize) {
@@ -3013,6 +3287,15 @@ fn extract_image(
         }
     }
 
+    if let Some(alpha) = img_meta.and_then(|m| m.alpha) {
+        for (i, &a) in alpha.iter().enumerate().take(pixel_count) {
+            if a < 250 {
+                has_transparency = true;
+            }
+            rgba[i * 4 + 3] = a;
+        }
+    }
+
     if let Some((sw, sh, alpha)) = smask_alpha {
         for py in 0..ih {
             let sy = ((py as u64 * sh as u64) / ih.max(1) as u64).min(sh.saturating_sub(1) as u64) as u32;
@@ -3027,11 +3310,7 @@ fn extract_image(
         }
     }
 
-    let img_buf = image::RgbaImage::from_raw(iw, ih, rgba)?;
-    let mut png_bytes = Vec::new();
-    image::DynamicImage::ImageRgba8(img_buf)
-        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-        .ok()?;
+    let png_bytes = encode_placed_image(iw, ih, rgba, has_transparency)?;
     Some(PlacedImage {
         page,
         x,
@@ -3132,15 +3411,25 @@ pub struct PdfTextBlock {
 /// Extracts positioned, editable text blocks from raw PDF bytes for in-place editing
 /// directly over the exact `hayro` page rendering.
 pub fn extract_editable_blocks(data: &[u8]) -> Result<Vec<PdfTextBlock>, String> {
-    extract_editable_blocks_with_progress(data, &mut |_, _| {})
+    extract_editable_blocks_with_password_and_progress(data, "", &mut |_, _| {})
 }
 
-/// Same as `extract_editable_blocks`, reporting incremental progress `(0.0..=1.0, status)` per page.
-pub fn extract_editable_blocks_with_progress(
+/// Same as `extract_editable_blocks`, using `password` for encrypted PDFs.
+#[cfg(test)]
+pub fn extract_editable_blocks_with_password(
     data: &[u8],
+    password: &str,
+) -> Result<Vec<PdfTextBlock>, String> {
+    extract_editable_blocks_with_password_and_progress(data, password, &mut |_, _| {})
+}
+
+/// Same as `extract_editable_blocks_with_progress`, using `password` for encrypted PDFs.
+pub fn extract_editable_blocks_with_password_and_progress(
+    data: &[u8],
+    password: &str,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Vec<PdfTextBlock>, String> {
-    let pdf = PdfDoc::open(data)?;
+    let pdf = PdfDoc::open_with_password(data, password)?;
     let root_obj = pdf
         .trailer
         .get("Root")
@@ -3183,6 +3472,8 @@ pub fn extract_editable_blocks_with_progress(
             idx,
             p,
             is_scribe_export,
+            false,
+            true,
             &mut all_spans,
             &mut all_images,
             &mut page_bg,
@@ -3313,16 +3604,23 @@ pub fn extract_editable_blocks_with_progress(
 
 /// Parses raw PDF bytes into an editable Syllabary `Document`.
 pub fn read(data: &[u8]) -> Result<Document, String> {
-    read_with_progress(data, &mut |_, _| {})
+    read_with_password_and_progress(data, "", &mut |_, _| {})
 }
 
-/// Parses raw PDF bytes into an editable Syllabary `Document`, reporting progress `(0.0..=1.0, status)`.
-pub fn read_with_progress(
+/// Parses raw PDF bytes using `password` into an editable Syllabary `Document`.
+#[cfg(test)]
+pub fn read_with_password(data: &[u8], password: &str) -> Result<Document, String> {
+    read_with_password_and_progress(data, password, &mut |_, _| {})
+}
+
+/// Parses raw PDF bytes using `password` into an editable Syllabary `Document`, reporting progress `(0.0..=1.0, status)`.
+pub fn read_with_password_and_progress(
     data: &[u8],
+    password: &str,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Document, String> {
     on_progress(0.05, "Parsing PDF structure…");
-    let pdf = PdfDoc::open(data)?;
+    let pdf = PdfDoc::open_with_password(data, password)?;
     let root_obj = pdf
         .trailer
         .get("Root")
@@ -3386,6 +3684,8 @@ pub fn read_with_progress(
             idx,
             p,
             is_scribe_export,
+            true,
+            false,
             &mut all_spans,
             &mut all_images,
             &mut page_bg,
@@ -7631,5 +7931,289 @@ BT 0 0 0 rg /F1 12 Tf 1 0 0 1 54 700 Tm (Statement Summary) Tj \
         assert_eq!(pf2.segments.len(), 2, "left batch ID and right Page 1 of 1 should split into 2 segments");
         assert_eq!(pf2.segments[0].align, Align::Left);
         assert_eq!(pf2.segments[1].align, Align::Right);
+    }
+
+    // Minimal MD5 + RC4 helpers for constructing encrypted PDF test fixtures (Rev 3, 128-bit RC4).
+    fn test_md5(msg: &[u8]) -> [u8; 16] {
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        ];
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        let mut buf = msg.to_vec();
+        let bit_len = (msg.len() as u64) * 8;
+        buf.push(0x80);
+        while buf.len() % 64 != 56 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&bit_len.to_le_bytes());
+        let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+        for chunk in buf.chunks_exact(64) {
+            let mut m = [0u32; 16];
+            for (i, w) in m.iter_mut().enumerate() {
+                *w = u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+            }
+            let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+            for i in 0..64 {
+                let (f, g) = match i {
+                    0..=15 => ((b & c) | ((!b) & d), i),
+                    16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                    32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | (!d)), (7 * i) % 16),
+                };
+                let tmp = d;
+                d = c;
+                c = b;
+                b = b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i]));
+                a = tmp;
+            }
+            a0 = a0.wrapping_add(a);
+            b0 = b0.wrapping_add(b);
+            c0 = c0.wrapping_add(c);
+            d0 = d0.wrapping_add(d);
+        }
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&a0.to_le_bytes());
+        out[4..8].copy_from_slice(&b0.to_le_bytes());
+        out[8..12].copy_from_slice(&c0.to_le_bytes());
+        out[12..16].copy_from_slice(&d0.to_le_bytes());
+        out
+    }
+
+    fn test_rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, j as usize);
+        }
+        let (mut i, mut j) = (0u8, 0u8);
+        data.iter()
+            .map(|&b| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(s[i as usize]);
+                s.swap(i as usize, j as usize);
+                b ^ s[(s[i as usize].wrapping_add(s[j as usize])) as usize]
+            })
+            .collect()
+    }
+
+    fn build_rc4_128_encrypted_pdf(user_pw: &str, owner_pw: &str, text: &str) -> Vec<u8> {
+        const PAD: [u8; 32] = [
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+            0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+        ];
+        let pad_pw = |pw: &str| {
+            let mut p = [0u8; 32];
+            let n = pw.len().min(32);
+            p[..n].copy_from_slice(&pw.as_bytes()[..n]);
+            if n < 32 {
+                p[n..].copy_from_slice(&PAD[..32 - n]);
+            }
+            p
+        };
+        let to_hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+
+        let file_id = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+        let perm: i32 = -1324;
+
+        // Algorithm 3: O value (Rev 3, 128-bit)
+        let mut o_hash = test_md5(&pad_pw(owner_pw));
+        for _ in 0..50 {
+            o_hash = test_md5(&o_hash);
+        }
+        let mut o_val = test_rc4(&o_hash, &pad_pw(user_pw));
+        for i in 1u8..=19 {
+            let ki: Vec<u8> = o_hash.iter().map(|b| b ^ i).collect();
+            o_val = test_rc4(&ki, &o_val);
+        }
+
+        // Algorithm 2: File encryption key (Rev 3, 128-bit)
+        let mut key_in = Vec::new();
+        key_in.extend_from_slice(&pad_pw(user_pw));
+        key_in.extend_from_slice(&o_val);
+        key_in.extend_from_slice(&perm.to_le_bytes());
+        key_in.extend_from_slice(&file_id);
+        let mut key = test_md5(&key_in);
+        for _ in 0..50 {
+            key = test_md5(&key);
+        }
+
+        // Algorithm 5: U value (Rev 3)
+        let mut u_in = Vec::new();
+        u_in.extend_from_slice(&PAD);
+        u_in.extend_from_slice(&file_id);
+        let mut u_val = test_rc4(&key, &test_md5(&u_in));
+        for i in 1u8..=19 {
+            let ki: Vec<u8> = key.iter().map(|b| b ^ i).collect();
+            u_val = test_rc4(&ki, &u_val);
+        }
+        u_val.resize(32, 0);
+
+        // Encrypt content stream for object 4, gen 0
+        let raw_stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let mut obj4_key_in = key.to_vec();
+        obj4_key_in.extend_from_slice(&4u32.to_le_bytes()[..3]);
+        obj4_key_in.extend_from_slice(&0u16.to_le_bytes());
+        let obj4_key = test_md5(&obj4_key_in);
+        let enc_stream = test_rc4(&obj4_key, raw_stream.as_bytes());
+
+        let mut out = b"%PDF-1.6\n".to_vec();
+        let mut offsets = vec![0usize; 7];
+        let mut push_obj = |id: u32, body: &[u8]| {
+            offsets[id as usize] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        );
+        let mut s_obj = format!("<< /Length {} >>\nstream\n", enc_stream.len()).into_bytes();
+        s_obj.extend_from_slice(&enc_stream);
+        s_obj.extend_from_slice(b"\nendstream");
+        push_obj(4, &s_obj);
+        push_obj(5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        push_obj(
+            6,
+            format!(
+                "<< /Filter /Standard /V 2 /R 3 /Length 128 /P {perm} /O <{}> /U <{}> >>",
+                to_hex(&o_val),
+                to_hex(&u_val)
+            )
+            .as_bytes(),
+        );
+        let xref_pos = out.len();
+        out.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        let id_hex = to_hex(&file_id);
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 7 /Root 1 0 R /Encrypt 6 0 R /ID [<{id_hex}> <{id_hex}>] >>\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_import_ignores_imagemask_false() {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize; 6];
+        let mut push_obj = |id: u32, body: &[u8]| {
+            offsets[id as usize] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        let cs = b"q 100 0 0 100 72 600 cm /Im1 Do Q";
+        // 1x1 bright red RGB pixel with explicit /ImageMask false
+        let px = [255u8, 0, 0];
+        push_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+        );
+        push_obj(4, format!("<< /Length {} >>\nstream\n{}\nendstream", cs.len(), std::str::from_utf8(cs).unwrap()).as_bytes());
+        let mut im_body = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /ImageMask false /Length 3 >>\nstream\n".to_vec();
+        im_body.extend_from_slice(&px);
+        im_body.extend_from_slice(b"\nendstream");
+        push_obj(5, &im_body);
+        let xref_pos = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
+
+        let doc = read(&out).expect("parse PDF with /ImageMask false");
+        assert_eq!(doc.images.len(), 1, "1x1 RGB image with /ImageMask false must import");
+        let (_, _, rgba) = doc.images[0].decode_rgba().expect("decode imported image");
+        assert!(rgba[0] > 200 && rgba[1] < 40 && rgba[2] < 40, "expected red pixel, got {:?}", &rgba[..4]);
+    }
+
+    #[test]
+    fn pdf_import_decrypts_rc4_128_empty_and_user_password() {
+        // 1. Owner-restricted PDF with empty user password opens automatically
+        let restricted = build_rc4_128_encrypted_pdf("", "owner-secret", "Empty User Password OK");
+        let hpdf = crate::pdf::hayro_open_pdf(std::sync::Arc::new(restricted.clone()), "")
+            .expect("hayro opens owner-restricted PDF with empty password");
+        assert_eq!(crate::pdf::hayro_pdf_dims(&hpdf).len(), 1);
+        let blocks = extract_editable_blocks(&restricted).expect("extract blocks from restricted PDF");
+        assert!(blocks.iter().any(|b| b.text.contains("Empty User Password OK")), "blocks: {blocks:?}");
+        let doc = read(&restricted).expect("read owner-restricted PDF");
+        assert!(doc.plain_text().contains("Empty User Password OK"));
+
+        // 2. User-password-protected PDF requires the password
+        let protected = build_rc4_128_encrypted_pdf("secret42", "owner-secret", "Unlocked Secret Text");
+        let err_empty = crate::pdf::hayro_open_pdf(std::sync::Arc::new(protected.clone()), "").err();
+        assert_eq!(
+            err_empty,
+            Some(hayro::hayro_syntax::LoadPdfError::Decryption(
+                hayro::hayro_syntax::DecryptionError::PasswordProtected
+            ))
+        );
+        assert_eq!(read(&protected).err().as_deref(), Some(PDF_PASSWORD_REQUIRED_ERR));
+        assert_eq!(read_with_password(&protected, "wrong").err().as_deref(), Some(PDF_PASSWORD_REQUIRED_ERR));
+
+        let unlocked_pdf = crate::pdf::hayro_open_pdf(std::sync::Arc::new(protected.clone()), "secret42")
+            .expect("hayro unlocks PDF with correct password");
+        assert_eq!(crate::pdf::hayro_pdf_dims(&unlocked_pdf).len(), 1);
+        let unlocked_doc = read_with_password(&protected, "secret42").expect("read with correct password");
+        assert!(unlocked_doc.plain_text().contains("Unlocked Secret Text"));
+        let unlocked_blocks = extract_editable_blocks_with_password(&protected, "secret42")
+            .expect("extract blocks with correct password");
+        assert!(unlocked_blocks.iter().any(|b| b.text.contains("Unlocked Secret Text")));
+    }
+
+    #[test]
+    fn pdf_import_opens_encrypted_jpx_compute_pdf() {
+        let path = std::path::Path::new(r"c:\Users\asten\OneDrive\Desktop\1982-c64-compute-27.pdf");
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read 1982-c64-compute-27.pdf");
+        let arc = std::sync::Arc::new(bytes.clone());
+
+        let hpdf = crate::pdf::hayro_open_pdf(arc, "").expect("hayro opens encrypted JPX PDF");
+        let dims = crate::pdf::hayro_pdf_dims(&hpdf);
+        assert_eq!(dims.len(), 13, "expected 13 pages");
+
+        for page_idx in 0..dims.len() {
+            let (w, h, rgba) = crate::pdf::hayro_render_loaded_page_rgba(&hpdf, page_idx, 0.5)
+                .expect("render JPX page");
+            assert!(w > 0 && h > 0);
+            let non_white = rgba.chunks_exact(4).any(|px| px[0] < 245 || px[1] < 245 || px[2] < 245);
+            assert!(non_white, "page {page_idx} rendered blank white");
+        }
+
+        let blocks = extract_editable_blocks(&bytes).expect("extract OCR blocks from encrypted JPX PDF");
+        let joined: String = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("COMPUTE"), "expected COMPUTE in extracted blocks");
+        assert!(joined.contains("Commodore 64"), "expected Commodore 64 in extracted blocks");
+
+        let doc = read(&bytes).expect("read encrypted JPX PDF into reflowable Document");
+        assert_eq!(
+            doc.images.len(),
+            13,
+            "expected all 13 JPXDecode full-page scans to be decoded as images"
+        );
     }
 }

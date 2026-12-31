@@ -38,6 +38,11 @@ pub enum Dialog {
     Citations(CitationEntry),
     Dictionary,
     Rename(String),
+    PdfPassword {
+        path: PathBuf,
+        password: String,
+        error: Option<String>,
+    },
     #[cfg_attr(target_os = "windows", expect(dead_code, reason = "Constructed on macOS and Linux; Windows uses native PrintDlgW directly"))]
     Print(crate::print::PrintJobConfig),
     DesignSheet,
@@ -1033,6 +1038,50 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 open = false;
             } else if open && matches!(app.dialog, Dialog::Rename(_)) {
                 app.dialog = Dialog::Rename(name);
+            }
+        }
+        Dialog::PdfPassword { path, mut password, error } => {
+            let mut commit = false;
+            let mut cancel = false;
+            let file_name = path
+                .file_name()
+                .map_or_else(|| "PDF".into(), |n| n.to_string_lossy().to_string());
+            window("Password Required").open(&mut open).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.label(format!("Enter the password to open \"{file_name}\":"));
+                if let Some(ref err) = error {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::from_rgb(200, 48, 48), err);
+                }
+                ui.add_space(6.0);
+                let te = egui::TextEdit::singleline(&mut password)
+                    .password(true)
+                    .desired_width(320.0);
+                let r = ui.add(te);
+                if error.is_some() || password.is_empty() {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Unlock").clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if commit {
+                app.dialog = Dialog::None;
+                app.open_path_async_with_password(&path, password);
+                return;
+            } else if cancel {
+                open = false;
+            } else if open && matches!(app.dialog, Dialog::PdfPassword { .. }) {
+                app.dialog = Dialog::PdfPassword { path, password, error };
             }
         }
         Dialog::Print(mut cfg) => {

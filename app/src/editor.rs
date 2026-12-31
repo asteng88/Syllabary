@@ -120,7 +120,11 @@ pub struct PdfSearchMatch {
 /// Pixel-accurate PDF page viewer & in-place text editor backed by `hayro` and `krilla`.
 pub struct PdfExactView {
     pub bytes: std::sync::Arc<Vec<u8>>,
+    pub pdf: Option<std::sync::Arc<hayro::hayro_syntax::Pdf>>,
+    pub password: String,
     pub extra_sources: Vec<std::sync::Arc<Vec<u8>>>,
+    pub extra_pdfs: Vec<Option<std::sync::Arc<hayro::hayro_syntax::Pdf>>>,
+    pub extra_passwords: Vec<String>,
     pub page_order: Vec<crate::pdf::PdfPageRef>,
     pub selected_pages: std::collections::BTreeSet<usize>,
     pub pages_modified: bool,
@@ -165,6 +169,40 @@ impl PdfExactView {
         out.push(self.bytes.clone());
         out.extend(self.extra_sources.iter().cloned());
         out
+    }
+
+    /// Returns passwords corresponding to `sources()` (index 0 = primary, 1+ = merged PDFs).
+    pub fn source_passwords(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(1 + self.extra_passwords.len());
+        out.push(self.password.clone());
+        out.extend(self.extra_passwords.iter().cloned());
+        out
+    }
+
+    /// Renders a page from the cached `hayro` PDF for `source_idx`, avoiding re-parsing per page.
+    fn render_source_page(
+        &self,
+        source_idx: usize,
+        page_idx: usize,
+        scale: f32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let cached = if source_idx == 0 {
+            self.pdf.as_deref()
+        } else {
+            self.extra_pdfs.get(source_idx - 1).and_then(|p| p.as_deref())
+        };
+        if let Some(pdf) = cached {
+            return crate::pdf::hayro_render_loaded_page_rgba(pdf, page_idx, scale);
+        }
+        let src_bytes = if source_idx == 0 {
+            self.bytes.clone()
+        } else {
+            self.extra_sources
+                .get(source_idx - 1)
+                .cloned()
+                .unwrap_or_else(|| self.bytes.clone())
+        };
+        crate::pdf::hayro_render_page_rgba(src_bytes, page_idx, scale)
     }
 
     fn sync_page_dims(&mut self) {
@@ -262,14 +300,17 @@ impl PdfExactView {
 
     /// Appends all pages from another PDF into this Exact PDF view.
     pub fn merge_pdf_bytes(&mut self, bytes: std::sync::Arc<Vec<u8>>) -> Result<usize, String> {
-        let dims = crate::pdf::hayro_pdf_info(bytes.clone())
-            .ok_or_else(|| "Couldn't read pages from the selected PDF.".to_string())?;
+        let loaded = crate::pdf::hayro_open_pdf(bytes.clone(), "")
+            .map_err(|_| "Couldn't read pages from the selected PDF.".to_string())?;
+        let dims = crate::pdf::hayro_pdf_dims(&loaded);
         if dims.is_empty() {
             return Err("Selected PDF has no pages.".into());
         }
         let source_idx = 1 + self.extra_sources.len();
         let page_offset = self.page_order.len();
         self.extra_sources.push(bytes.clone());
+        self.extra_pdfs.push(Some(loaded));
+        self.extra_passwords.push(String::new());
         for (pi, &(w, h)) in dims.iter().enumerate() {
             self.page_order.push(crate::pdf::PdfPageRef {
                 source_idx,
@@ -303,32 +344,31 @@ impl PdfExactView {
         let pref = self.page_order.get(display_idx)?.clone();
         let key = (pref.source_idx, pref.page_idx, pref.rotation_deg, filter);
         self.thumb_textures.retain(|&(_, _, _, flt), _| flt == filter);
-        let src_bytes = if pref.source_idx == 0 {
-            self.bytes.clone()
-        } else {
-            self.extra_sources.get(pref.source_idx - 1)?.clone()
-        };
-        let tex = self.thumb_textures.entry(key).or_insert_with(|| {
-            let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, 0.25)
-                .unwrap_or((1, 1, vec![255, 255, 255, 255]));
-            let turns = ((pref.rotation_deg / 90) % 4) as u8;
-            let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
-            crate::pdf::apply_pdf_read_filter(&mut frgba, filter);
-            let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
-            ctx.load_texture(
-                format!(
-                    "pdf_thumb_{}_{}_{}_{}_{}",
-                    tab_id,
-                    pref.source_idx,
-                    pref.page_idx,
-                    pref.rotation_deg,
-                    filter.id()
-                ),
-                img,
-                crisp_image_texture_options(),
-            )
-        });
-        Some(tex.id())
+        if self.thumb_textures.contains_key(&key) {
+            return self.thumb_textures.get(&key).map(|t| t.id());
+        }
+        let (rw, rh, rgba) = self
+            .render_source_page(pref.source_idx, pref.page_idx, 0.25)
+            .unwrap_or((1, 1, vec![255, 255, 255, 255]));
+        let turns = ((pref.rotation_deg / 90) % 4) as u8;
+        let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
+        crate::pdf::apply_pdf_read_filter(&mut frgba, filter);
+        let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
+        let tex = ctx.load_texture(
+            format!(
+                "pdf_thumb_{}_{}_{}_{}_{}",
+                tab_id,
+                pref.source_idx,
+                pref.page_idx,
+                pref.rotation_deg,
+                filter.id()
+            ),
+            img,
+            crisp_image_texture_options(),
+        );
+        let id = tex.id();
+        self.thumb_textures.insert(key, tex);
+        Some(id)
     }
 
     /// Finds all occurrences of `query` across non-deleted PDF text blocks in reading order.
@@ -444,7 +484,9 @@ impl PdfExactView {
     /// the freshly baked PDF directly via `hayro`.
     pub fn reload_saved(&mut self, bytes: Vec<u8>) {
         let arc = std::sync::Arc::new(bytes);
-        if let Some(dims) = crate::pdf::hayro_pdf_info(arc.clone()) {
+        let loaded = crate::pdf::hayro_open_pdf(arc.clone(), "").ok();
+        if let Some(ref pdf) = loaded {
+            let dims = crate::pdf::hayro_pdf_dims(pdf);
             if !dims.is_empty() {
                 self.page_dims_pt = dims;
             }
@@ -452,7 +494,11 @@ impl PdfExactView {
         let fresh_blocks = crate::pdf_import::extract_editable_blocks(&arc).unwrap_or_default();
         self.next_block_id = fresh_blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
         self.bytes = arc;
+        self.pdf = loaded;
+        self.password.clear();
         self.extra_sources.clear();
+        self.extra_pdfs.clear();
+        self.extra_passwords.clear();
         self.page_order = self
             .page_dims_pt
             .iter()
@@ -764,18 +810,32 @@ impl Tab {
     /// text blocks for in-place editing (`PdfMode::Read` ↔ `PdfMode::Edit`).
     pub fn attach_pdf_exact_view(&mut self, bytes: Vec<u8>) {
         let arc = std::sync::Arc::new(bytes);
-        if let Some(dims) = crate::pdf::hayro_pdf_info(arc.clone()) {
+        if let Ok(loaded) = crate::pdf::hayro_open_pdf(arc.clone(), "") {
+            let dims = crate::pdf::hayro_pdf_dims(&loaded);
             if !dims.is_empty() {
                 let blocks = crate::pdf_import::extract_editable_blocks(&arc).unwrap_or_default();
-                self.attach_prepared_pdf_view(arc, dims, blocks);
+                self.attach_prepared_pdf_view_with_loaded(arc, Some(loaded), String::new(), dims, blocks);
             }
         }
     }
 
     /// Attaches a pre-parsed PDF view computed on a background thread without blocking the UI.
+    #[cfg(test)]
     pub fn attach_prepared_pdf_view(
         &mut self,
         bytes: std::sync::Arc<Vec<u8>>,
+        page_dims_pt: Vec<(f32, f32)>,
+        blocks: Vec<crate::pdf_import::PdfTextBlock>,
+    ) {
+        self.attach_prepared_pdf_view_with_loaded(bytes, None, String::new(), page_dims_pt, blocks);
+    }
+
+    /// Attaches a pre-parsed PDF view along with its cached `hayro` handle and optional password.
+    pub fn attach_prepared_pdf_view_with_loaded(
+        &mut self,
+        bytes: std::sync::Arc<Vec<u8>>,
+        pdf: Option<std::sync::Arc<hayro::hayro_syntax::Pdf>>,
+        password: String,
         page_dims_pt: Vec<(f32, f32)>,
         blocks: Vec<crate::pdf_import::PdfTextBlock>,
     ) {
@@ -796,7 +856,11 @@ impl Tab {
             .collect();
         self.pdf_view = Some(PdfExactView {
             bytes,
+            pdf,
+            password,
             extra_sources: Vec::new(),
+            extra_pdfs: Vec::new(),
+            extra_passwords: Vec::new(),
             page_order,
             selected_pages: std::collections::BTreeSet::new(),
             pages_modified: false,
@@ -2454,23 +2518,16 @@ impl Tab {
                     width_pt: sz.x / px_per_pt,
                     height_pt: sz.y / px_per_pt,
                 });
-                let src_bytes = if pref.source_idx == 0 {
-                    pv.bytes.clone()
-                } else {
-                    pv.extra_sources
-                        .get(pref.source_idx - 1)
-                        .cloned()
-                        .unwrap_or_else(|| pv.bytes.clone())
-                };
                 let tex_key = (pref.source_idx, pref.page_idx, pref.rotation_deg, scale_key, pdf_filter);
-                let tex = pv.textures.entry(tex_key).or_insert_with(|| {
-                    let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, raster_scale)
+                if !pv.textures.contains_key(&tex_key) {
+                    let (rw, rh, rgba) = pv
+                        .render_source_page(pref.source_idx, pref.page_idx, raster_scale)
                         .unwrap_or((1, 1, vec![255, 255, 255, 255]));
                     let turns = ((pref.rotation_deg / 90) % 4) as u8;
                     let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
                     crate::pdf::apply_pdf_read_filter(&mut frgba, pdf_filter);
                     let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
-                    ui.ctx().load_texture(
+                    let tex = ui.ctx().load_texture(
                         format!(
                             "pdf_exact_{}_{}_{}_{}_{}_{}",
                             self.id,
@@ -2482,8 +2539,10 @@ impl Tab {
                         ),
                         img,
                         crisp_image_texture_options(),
-                    )
-                });
+                    );
+                    pv.textures.insert(tex_key, tex);
+                }
+                let tex = &pv.textures[&tex_key];
                 painter.image(
                     tex.id(),
                     rect,
@@ -4036,23 +4095,16 @@ impl Tab {
                     width_pt: base_sz.x / px_per_pt,
                     height_pt: base_sz.y / px_per_pt,
                 });
-                let src_bytes = if pref.source_idx == 0 {
-                    pv.bytes.clone()
-                } else {
-                    pv.extra_sources
-                        .get(pref.source_idx - 1)
-                        .cloned()
-                        .unwrap_or_else(|| pv.bytes.clone())
-                };
                 let tex_key = (pref.source_idx, pref.page_idx, pref.rotation_deg, scale_key, pdf_filter);
-                let tex = pv.textures.entry(tex_key).or_insert_with(|| {
-                    let (rw, rh, rgba) = crate::pdf::hayro_render_page_rgba(src_bytes, pref.page_idx, raster_scale)
+                if !pv.textures.contains_key(&tex_key) {
+                    let (rw, rh, rgba) = pv
+                        .render_source_page(pref.source_idx, pref.page_idx, raster_scale)
                         .unwrap_or((1, 1, vec![255, 255, 255, 255]));
                     let turns = ((pref.rotation_deg / 90) % 4) as u8;
                     let (fw, fh, mut frgba) = crate::pdf::rotate_rgba_90_cw(rw, rh, rgba, turns);
                     crate::pdf::apply_pdf_read_filter(&mut frgba, pdf_filter);
                     let img = egui::ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &frgba);
-                    ui.ctx().load_texture(
+                    let tex = ui.ctx().load_texture(
                         format!(
                             "pdf_exact_{}_{}_{}_{}_{}_{}",
                             self.id,
@@ -4064,8 +4116,10 @@ impl Tab {
                         ),
                         img,
                         crisp_image_texture_options(),
-                    )
-                });
+                    );
+                    pv.textures.insert(tex_key, tex);
+                }
+                let tex = &pv.textures[&tex_key];
                 painter.image(
                     tex.id(),
                     draw_rect,

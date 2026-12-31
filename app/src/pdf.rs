@@ -1377,20 +1377,33 @@ pub fn apply_pdf_read_filter(rgba: &mut [u8], filter: PdfReadFilter) {
     }
 }
 
-/// Returns the number of pages and `(width_pt, height_pt)` of each page in a raw PDF file.
-pub fn hayro_pdf_info(pdf_bytes: Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
-    let pdf = hayro::hayro_syntax::Pdf::new(pdf_bytes).ok()?;
-    Some(pdf.pages().iter().map(|p| p.render_dimensions()).collect())
+/// Opens a PDF document with `hayro-syntax` using `password` (pass `""` for unencrypted
+/// PDFs or PDFs with only owner-password permission restrictions).
+pub fn hayro_open_pdf(
+    pdf_bytes: Arc<Vec<u8>>,
+    password: &str,
+) -> Result<Arc<hayro::hayro_syntax::Pdf>, hayro::hayro_syntax::LoadPdfError> {
+    hayro::hayro_syntax::Pdf::new_with_password(pdf_bytes, password).map(Arc::new)
 }
 
-/// Renders a single page (`0`-based `page_idx`) of a raw PDF to `(width, height, unpremultiplied_rgba)`
-/// using `hayro` (pure-Rust ISO 32000 PDF interpreter & `vello_cpu` rasterizer).
-pub fn hayro_render_page_rgba(
-    pdf_bytes: Arc<Vec<u8>>,
+/// Returns `(width_pt, height_pt)` for every page in an already-loaded `hayro` PDF.
+pub fn hayro_pdf_dims(pdf: &hayro::hayro_syntax::Pdf) -> Vec<(f32, f32)> {
+    pdf.pages().iter().map(|p| p.render_dimensions()).collect()
+}
+
+/// Returns the number of pages and `(width_pt, height_pt)` of each page in a raw PDF file.
+pub fn hayro_pdf_info(pdf_bytes: Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {
+    let pdf = hayro_open_pdf(pdf_bytes, "").ok()?;
+    Some(hayro_pdf_dims(&pdf))
+}
+
+/// Renders a single page (`0`-based `page_idx`) of an already-loaded `hayro` PDF to
+/// `(width, height, unpremultiplied_rgba)` using `hayro` and `vello_cpu`.
+pub fn hayro_render_loaded_page_rgba(
+    pdf: &hayro::hayro_syntax::Pdf,
     page_idx: usize,
     scale: f32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let pdf = hayro::hayro_syntax::Pdf::new(pdf_bytes).ok()?;
     let page = pdf.pages().get(page_idx)?;
     let cache = hayro::RenderCache::new();
     let interp = hayro::hayro_interpret::InterpreterSettings::default();
@@ -1406,6 +1419,17 @@ pub fn hayro_render_page_rgba(
     // With opaque WHITE bg_color every pixel has alpha = 255, so premultiplied == unpremultiplied RGBA.
     let rgba = pixmap.data_as_u8_slice().to_vec();
     Some((w, h, rgba))
+}
+
+/// Renders a single page (`0`-based `page_idx`) of a raw PDF to `(width, height, unpremultiplied_rgba)`
+/// using `hayro` (pure-Rust ISO 32000 PDF interpreter & `vello_cpu` rasterizer).
+pub fn hayro_render_page_rgba(
+    pdf_bytes: Arc<Vec<u8>>,
+    page_idx: usize,
+    scale: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let pdf = hayro_open_pdf(pdf_bytes, "").ok()?;
+    hayro_render_loaded_page_rgba(&pdf, page_idx, scale)
 }
 
 /// Descriptor for a single page inside an organized/merged PDF document.
@@ -1485,9 +1509,29 @@ pub fn export_organized_pdf(
     blocks: &[crate::pdf_import::PdfTextBlock],
     annotations: &[crate::pdf_annot::PdfAnnotation],
 ) -> Result<Vec<u8>, String> {
+    export_organized_pdf_with_passwords(sources, &[], pages, blocks, annotations)
+}
+
+/// Same as `export_organized_pdf`, opening each source PDF once with its optional password
+/// so encrypted PDFs export cleanly without re-parsing the source on every page.
+pub fn export_organized_pdf_with_passwords(
+    sources: &[Arc<Vec<u8>>],
+    passwords: &[String],
+    pages: &[PdfPageRef],
+    blocks: &[crate::pdf_import::PdfTextBlock],
+    annotations: &[crate::pdf_annot::PdfAnnotation],
+) -> Result<Vec<u8>, String> {
     if pages.is_empty() {
         return Err("PDF has no pages to export.".into());
     }
+    let loaded_sources: Vec<Option<Arc<hayro::hayro_syntax::Pdf>>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let pw = passwords.get(i).map(String::as_str).unwrap_or("");
+            hayro_open_pdf(src.clone(), pw).ok()
+        })
+        .collect();
     let mut kdoc = krilla::Document::new();
     kdoc.set_metadata(Metadata::new().producer("Syllabary".to_string()));
     let mut fonts = FontCache::new();
@@ -1504,8 +1548,8 @@ pub fn export_organized_pdf(
             let mut surface = page.surface();
 
             // 1. Crisp high-DPI visual base from the referenced source PDF page (with rotation)
-            if let Some(src_bytes) = sources.get(pref.source_idx) {
-                if let Some((rw, rh, rgba)) = hayro_render_page_rgba(src_bytes.clone(), pref.page_idx, 2.5) {
+            if let Some(Some(pdf)) = loaded_sources.get(pref.source_idx) {
+                if let Some((rw, rh, rgba)) = hayro_render_loaded_page_rgba(pdf, pref.page_idx, 2.5) {
                     let turns = ((pref.rotation_deg / 90) % 4) as u8;
                     let (fw, fh, frgba) = rotate_rgba_90_cw(rw, rh, rgba, turns);
                     let kimg = KImage::from_rgba8(frgba, fw, fh);

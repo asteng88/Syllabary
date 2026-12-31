@@ -2,6 +2,17 @@
 
 All notable changes to **Syllabary** are documented in this file.
 
+## [0.4.3] - 2026-12-31
+
+### Fixed
+- **Encrypted & Permissions-Restricted PDF Support:** Backed PDF parsing with `hayro-syntax` so RC4/AES-encrypted PDFs with empty user passwords (owner-password restrictions) open automatically without error (`app/src/pdf_import.rs`, `app/src/pdf.rs`).
+- **Password Prompt for Protected PDFs:** Added a `Password Required` modal dialog (`Dialog::PdfPassword`) and background loader prompt flow so user-password-protected PDFs can be unlocked, viewed, searched, and exported (`app/src/dialogs.rs`, `app/src/app.rs`, `app/src/pdf.rs`).
+- **Modern PDF Image & Stream Filters (`JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`, `LZWDecode`):** Delegated stream and image decoding to `hayro-syntax` (including `Crypt` pass-through), fixed `/ImageMask false` misclassification, and avoided redundant PNG encoding of large opaque scanned pages by encoding them as JPEG (quality 85) (`app/src/pdf_import.rs`).
+- **Resilient `hayro`-First Opening & Cached Rendering:** Switched `open_path` and `open_path_async_with_password` to open PDFs with `hayro` first (falling back to `fallback_pdf_doc` if Reflow import fails), cached loaded `Arc<Pdf>` handles and passwords in `PdfExactView` to avoid re-parsing per page/thumbnail/export, and switched exports to `export_organized_pdf_with_passwords` (`app/src/editor.rs`, `app/src/app.rs`, `app/src/pdf.rs`).
+- **Invisible OCR Text Search & Selection (`3 Tr`):** Extracted rendering-mode-3 OCR text layers in Exact PDF view (`extract_editable_blocks*`) so scanned PDFs are searchable and selectable while keeping Reflow mode free of duplicate OCR text over full-page scans (`app/src/pdf_import.rs`).
+
+---
+
 ## [0.4.2] - 2026-12-26
 
 ### Added
